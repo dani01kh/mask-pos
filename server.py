@@ -140,6 +140,10 @@ class ProductDetailsIn(BaseModel):
 class ProductDeleteIn(BaseModel):
     product_id: int
 
+class ProductBarcodeIn(BaseModel):
+    product_id: int
+    barcode: str
+
 class SaleCreateIn(BaseModel):
     cart_lines: List[dict]
     payment_method: str = "CASH"
@@ -476,6 +480,15 @@ def api_find_by_barcode(barcode: str):
     row = L.find_product_by_barcode(barcode)
     return {"item": _as_dict_row(row)}
 
+@app.get("/products/by_barcode_any/{barcode}")
+def api_find_by_barcode_any(barcode: str):
+    row = L.find_product_by_barcode_any(barcode)
+    return {"item": _as_dict_row(row)}
+
+@app.get("/products/quick")
+def api_list_quick_products(query: str = "", include_deleted: int = 1):
+    return {"items": _as_list(L.list_quick_products(query, bool(include_deleted)))}
+
 @app.get("/products/reorder-suggestions")
 def api_reorder_suggestions(days: int = 30, target_days: int = 14, supplier: str = "", limit: int = 1000):
     return {"items": _as_list(L.reorder_suggestions(days, target_days, supplier, limit))}
@@ -535,6 +548,35 @@ def api_delete_product(p: ProductDeleteIn):
     snap["is_deleted"] = 1
     _cloud_enqueue("delete", "product", snap.get("barcode") or p.product_id, snap)
     return {"ok": True}
+
+@app.post("/products/update_barcode")
+def api_update_product_barcode(p: ProductBarcodeIn):
+    before = _product_snapshot(product_id=p.product_id)
+    try:
+        ok = L.update_product_barcode(p.product_id, p.barcode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    snap = _product_snapshot(product_id=p.product_id)
+    if ok and snap:
+        old_barcode = str((before or {}).get("barcode") or "")
+        new_barcode = str((snap or {}).get("barcode") or "")
+        if old_barcode and new_barcode and old_barcode != new_barcode:
+            retired = dict(before or {})
+            retired["is_deleted"] = 1
+            _cloud_enqueue("delete", "product", old_barcode, retired)
+        _cloud_enqueue("update", "product", snap.get("barcode") or p.product_id, snap)
+    return {"ok": bool(ok)}
+
+@app.post("/products/restore")
+def api_restore_product(p: ProductDeleteIn):
+    try:
+        ok = L.restore_product(p.product_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    snap = _product_snapshot(product_id=p.product_id)
+    if ok and snap:
+        _cloud_enqueue("update", "product", snap.get("barcode") or p.product_id, snap)
+    return {"ok": bool(ok)}
 
 
 # ---------------- Sales ----------------

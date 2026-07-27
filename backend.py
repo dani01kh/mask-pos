@@ -2404,6 +2404,53 @@ def find_product_by_barcode(barcode):
     return _remote_get(f"/products/by_barcode/{barcode}").get("item")
 
 
+def find_product_by_barcode_any(barcode):
+    if _use_local_db():
+        return _local().find_product_by_barcode_any(barcode)
+    return _remote_get(f"/products/by_barcode_any/{barcode}").get("item")
+
+
+def list_quick_products(query="", include_deleted=True):
+    if _use_local_db():
+        return _local().list_quick_products(query, include_deleted)
+    return _remote_get(
+        "/products/quick",
+        {"query": query, "include_deleted": 1 if include_deleted else 0},
+    ).get("items", [])
+
+
+def update_product_barcode(product_id, barcode):
+    if _use_local_db():
+        before = _product_snapshot_local(product_id)
+        ok = _local().update_product_barcode(product_id, barcode)
+        if ok:
+            snapshot = _product_snapshot_local(product_id)
+            old_barcode = str((before or {}).get("barcode") or "")
+            new_barcode = str((snapshot or {}).get("barcode") or "")
+            if old_barcode and new_barcode and old_barcode != new_barcode:
+                retired = dict(before or {})
+                retired["is_deleted"] = 1
+                _cloud_enqueue("delete", "product", old_barcode, retired)
+            _cloud_enqueue("update", "product", (snapshot or {}).get("barcode") or product_id, snapshot or {})
+        return ok
+    return bool(_remote_post("/products/update_barcode", {
+        "product_id": int(product_id),
+        "barcode": str(barcode or ""),
+    }).get("ok", True))
+
+
+def restore_product(product_id):
+    if _use_local_db():
+        ok = _local().restore_product(product_id)
+        if ok:
+            snapshot = _product_snapshot_local(product_id)
+            _cloud_enqueue("update", "product", (snapshot or {}).get("barcode") or product_id, snapshot or {})
+        return ok
+    return bool(_remote_post("/products/restore", {
+        "product_id": int(product_id),
+    }).get("ok", True))
+
+
 def update_product(product_id, name, sell_price, stock_qty, low_stock_level, location="", category="", brand=""):
     if _use_local_db():
         ok = _local().update_product(product_id, name, sell_price, stock_qty, low_stock_level, location, category, brand)

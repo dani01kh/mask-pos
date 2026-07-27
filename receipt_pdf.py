@@ -2,6 +2,7 @@
 from pathlib import Path
 from datetime import datetime
 import tempfile
+import re
 
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
@@ -261,6 +262,24 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     c.save()
     return pdf_path
 
+def _gift_receipt_item_name(value) -> str:
+    """Strip internal promotion labels from the customer-facing gift copy."""
+    name = str(value or "").strip()
+    patterns = (
+        r"\s*\(SALE\s+-?\d+(?:\.\d+)?%\)\s*$",
+        r"\s*\(OFFER\s+\d+\s*/\s*\$?\d+(?:\.\d+)?\)\s*$",
+    )
+    changed = True
+    while changed and name:
+        changed = False
+        for pattern in patterns:
+            clean = re.sub(pattern, "", name, flags=re.IGNORECASE).strip()
+            if clean != name:
+                name = clean
+                changed = True
+    return name
+
+
 def create_gift_receipt_pdf(shop_name: str, sale, items) -> Path:
     """Gift receipt sized for thermal printers (80mm)."""
     out_dir = Path(tempfile.gettempdir()) / "mask_pos_pdfs"
@@ -311,7 +330,7 @@ def create_gift_receipt_pdf(shop_name: str, sale, items) -> Path:
 
     max_chars = 30
     for it in items:
-        name = str(_row_get(it, "name", "")) or ""
+        name = _gift_receipt_item_name(_row_get(it, "name", ""))
         qty = int(_row_get(it, "qty", 0) or 0)
         line = f"{qty} x {name}"
         draw_left(line[:max_chars], size=10)

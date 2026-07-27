@@ -604,9 +604,18 @@ def add_product(name, category="", brand="", sell_price=0.0, stock_qty=0, low_st
         if requested_barcode and len(requested_barcode) > 13:
             raise ValueError("Barcode must be 13 digits or fewer.")
         if requested_barcode:
-            cur.execute("SELECT 1 FROM products WHERE barcode = ? LIMIT 1", (requested_barcode,))
-            if cur.fetchone():
-                raise ValueError(f"Barcode already exists: {requested_barcode}")
+            cur.execute(
+                "SELECT id, name, is_deleted FROM products WHERE barcode = ? LIMIT 1",
+                (requested_barcode,),
+            )
+            existing = cur.fetchone()
+            if existing:
+                state = "archived" if int(existing["is_deleted"] or 0) else "active"
+                raise ValueError(
+                    f"Barcode {requested_barcode} belongs to {state} item "
+                    f"'{existing['name']}' (item #{existing['id']}). "
+                    "Open Quick Items to restore or edit it."
+                )
         barcode = requested_barcode or _unique_barcode(cur)
         cur.execute("""
             INSERT INTO products (
@@ -686,6 +695,127 @@ def find_product_by_barcode(barcode):
             LIMIT 1
         """, (str(barcode).strip(),))
         return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def find_product_by_barcode_any(barcode):
+    """Find a product even when it is archived.
+
+    Normal selling lookups intentionally hide archived rows. Management and
+    recovery screens use this function so a soft-deleted barcode never appears
+    to be both "not found" and "already exists".
+    """
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT * FROM products
+            WHERE barcode = ?
+            LIMIT 1
+        """, (str(barcode).strip(),))
+        return cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+
+def list_quick_products(query="", include_deleted=True):
+    """List quick/manual catalog items, optionally including archived rows."""
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        q = str(query or "").strip()
+        clauses = ["LOWER(TRIM(COALESCE(category, ''))) = 'quick'"]
+        params = []
+        if not include_deleted:
+            clauses.append("is_deleted = 0")
+        if q:
+            like = f"%{q}%"
+            clauses.append("(name LIKE ? OR barcode LIKE ?)")
+            params.extend((like, like))
+        cur.execute(
+            f"""
+            SELECT * FROM products
+            WHERE {' AND '.join(clauses)}
+            ORDER BY is_deleted ASC, id DESC
+            """,
+            tuple(params),
+        )
+        return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+def update_product_barcode(product_id, barcode):
+    """Change a product barcode without allowing hidden duplicate collisions."""
+    clean = "".join(ch for ch in str(barcode or "") if ch.isdigit())
+    if not clean:
+        raise ValueError("Barcode is required and must contain digits only.")
+    if len(clean) > 13:
+        raise ValueError("Barcode must be 13 digits or fewer.")
+
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        current = cur.execute(
+            "SELECT id, name, barcode FROM products WHERE id = ? LIMIT 1",
+            (int(product_id),),
+        ).fetchone()
+        if not current:
+            raise ValueError("Item no longer exists.")
+        existing = cur.execute(
+            "SELECT id, name, is_deleted FROM products WHERE barcode = ? AND id <> ? LIMIT 1",
+            (clean, int(product_id)),
+        ).fetchone()
+        if existing:
+            state = "archived" if int(existing["is_deleted"] or 0) else "active"
+            raise ValueError(
+                f"Barcode {clean} already belongs to {state} item "
+                f"'{existing['name']}' (item #{existing['id']})."
+            )
+        cur.execute(
+            "UPDATE products SET barcode = ? WHERE id = ?",
+            (clean, int(product_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
+    finally:
+        if conn:
+            conn.close()
+
+
+def restore_product(product_id):
+    """Restore a soft-deleted product so it becomes sellable and searchable."""
+    conn = None
+    try:
+        conn = get_conn()
+        cur = conn.cursor()
+        row = cur.execute(
+            "SELECT id FROM products WHERE id = ? LIMIT 1",
+            (int(product_id),),
+        ).fetchone()
+        if not row:
+            raise ValueError("Item no longer exists.")
+        cur.execute(
+            "UPDATE products SET is_deleted = 0 WHERE id = ?",
+            (int(product_id),),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        if conn:
+            conn.rollback()
+        raise
     finally:
         if conn:
             conn.close()
@@ -1425,9 +1555,18 @@ def add_product(name, category="", brand="", sell_price=0.0, stock_qty=0, low_st
         if requested_barcode and len(requested_barcode) > 13:
             raise ValueError("Barcode must be 13 digits or fewer.")
         if requested_barcode:
-            cur.execute("SELECT 1 FROM products WHERE barcode = ? LIMIT 1", (requested_barcode,))
-            if cur.fetchone():
-                raise ValueError(f"Barcode already exists: {requested_barcode}")
+            cur.execute(
+                "SELECT id, name, is_deleted FROM products WHERE barcode = ? LIMIT 1",
+                (requested_barcode,),
+            )
+            existing = cur.fetchone()
+            if existing:
+                state = "archived" if int(existing["is_deleted"] or 0) else "active"
+                raise ValueError(
+                    f"Barcode {requested_barcode} belongs to {state} item "
+                    f"'{existing['name']}' (item #{existing['id']}). "
+                    "Open Quick Items to restore or edit it."
+                )
         barcode = requested_barcode or _unique_barcode(cur)
         cur.execute("""
             INSERT INTO products (
