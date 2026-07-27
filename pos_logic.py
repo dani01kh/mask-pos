@@ -12,6 +12,7 @@ import random
 import re
 import math
 from datetime import datetime, date, timedelta
+from return_policy import return_policy_for_sale, return_window_override_requested
 
 def _base_dir() -> Path:
     # Allow parent/launcher to override via MASKPOS_DATA_DIR (useful when running the server)
@@ -3112,6 +3113,21 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
     try:
         conn = get_conn()
         cur = conn.cursor()
+
+        original_sale = cur.execute(
+            "SELECT id, created_at, notes FROM sales WHERE id = ? LIMIT 1",
+            (int(original_sale_id),),
+        ).fetchone()
+        if not original_sale:
+            raise ValueError("Original sale not found")
+        policy = return_policy_for_sale(original_sale)
+        if policy.get("expired") and not return_window_override_requested(notes):
+            deadline = policy.get("deadline")
+            deadline_text = deadline.strftime("%d %b %Y") if deadline else "the saved deadline"
+            raise ValueError(
+                f"This receipt's return/exchange period expired on {deadline_text}. "
+                "Manager authorization is required."
+            )
 
         # Validate requested quantities against what was sold minus what was already returned.
         # This prevents "infinite" returning and stock appearing from nowhere.

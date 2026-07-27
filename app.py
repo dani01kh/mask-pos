@@ -338,6 +338,8 @@ from backend import (
     set_store_name,
     get_store_subtitle,
     set_store_subtitle,
+    get_return_exchange_days,
+    set_return_exchange_days,
     get_lbp_per_usd,
     set_lbp_per_usd,
     get_daily_report_email_config,
@@ -371,6 +373,13 @@ from backend import (
     recreate_and_repair_product,
     get_ai_assistant_config,
     set_ai_assistant_config,
+)
+from return_policy import (
+    add_return_window_override,
+    append_return_policy_snapshot,
+    normalize_return_window_days,
+    return_policy_for_sale,
+    return_policy_status_text,
 )
 
 from ai_assistant import (
@@ -5569,6 +5578,15 @@ class CashierPage(tk.Frame):
                     notes = ";".join([p for p in notes_parts if p])
                 except Exception:
                     notes = ""
+                try:
+                    notes = append_return_policy_snapshot(
+                        notes,
+                        get_return_exchange_days(),
+                        sold_at=datetime.now(),
+                    )
+                except Exception:
+                    # A policy lookup failure must not lose an otherwise valid sale.
+                    notes = append_return_policy_snapshot(notes, 0, sold_at=datetime.now())
 
 
                 try:
@@ -12986,7 +13004,10 @@ class ReturnsPage(tk.Frame):
         self.credit_var = tk.StringVar(value="Credit: $0.00")
         self.selected_summary_var = tk.StringVar(value="0 items selected")
         self.exchange_session_var = tk.StringVar(value="No exchange credit is currently loaded.")
+        self.return_policy_var = tk.StringVar(value="No receipt loaded.")
         self.status_var = tk.StringVar(value="")
+        self._return_policy = {"limited": False, "expired": False}
+        self._return_window_override_sale_id = None
         self._processing_return = False
         self._build()
 
@@ -13052,6 +13073,15 @@ class ReturnsPage(tk.Frame):
             anchor="w",
         )
         self.sale_info_lbl.pack(fill="x", pady=(4, 0))
+        self.return_policy_lbl = tk.Label(
+            body.inner,
+            textvariable=self.return_policy_var,
+            bg=UI.CARD,
+            fg=UI.MUTED,
+            anchor="w",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.return_policy_lbl.pack(fill="x", pady=(4, 0))
         tk.Label(
             top_info,
             text="Double-click an item to return all available units",
@@ -13165,6 +13195,13 @@ class ReturnsPage(tk.Frame):
             padx=10,
             pady=10,
         ).pack(fill="x", pady=(18, 0))
+        self.btn_policy_override = GhostButton(
+            outcome.inner,
+            "Manager override expired receipt",
+            self.authorize_return_window_override,
+        )
+        self.btn_policy_override.pack(fill="x", pady=(8, 0))
+        self.btn_policy_override.config(state="disabled")
 
         tk.Label(
             body.inner,
@@ -13513,10 +13550,18 @@ class ReturnsPage(tk.Frame):
         self.items = []
         self.return_map = {}
         self._today_price_by_item_id = {}
+        self._return_policy = {"limited": False, "expired": False}
+        self._return_window_override_sale_id = None
         self.credit_var.set("Credit: $0.00")
         self.selected_summary_var.set("0 items selected")
+        self.return_policy_var.set("No receipt loaded.")
         self.status_var.set("")
         self.sale_info_lbl.config(text="No receipt loaded. Scan above or double-click a recent sale below.")
+        try:
+            self.return_policy_lbl.config(fg=UI.MUTED)
+            self.btn_policy_override.config(state="disabled")
+        except Exception:
+            pass
         try:
             self.tree.delete(*self.tree.get_children())
         except Exception:
@@ -13526,6 +13571,53 @@ class ReturnsPage(tk.Frame):
             self.scan_entry.focus()
         except Exception:
             pass
+        self._recalc_credit()
+
+    def _return_window_allowed(self) -> bool:
+        if not self.sale or not bool(self._return_policy.get("expired")):
+            return True
+        try:
+            return int(self._return_window_override_sale_id or 0) == int(self.sale.get("id") or 0)
+        except Exception:
+            return False
+
+    def _refresh_return_policy_state(self):
+        self._return_policy = return_policy_for_sale(self.sale or {})
+        allowed = self._return_window_allowed()
+        text = return_policy_status_text(self.sale or {})
+        if self._return_policy.get("expired") and allowed:
+            text += " Manager override approved for this return."
+        self.return_policy_var.set(text)
+        try:
+            if self._return_policy.get("expired") and not allowed:
+                self.return_policy_lbl.config(fg=UI.DANGER)
+                self.btn_policy_override.config(state="normal")
+            elif self._return_policy.get("limited"):
+                self.return_policy_lbl.config(fg=UI.SUCCESS)
+                self.btn_policy_override.config(state="disabled")
+            else:
+                self.return_policy_lbl.config(fg=UI.MUTED)
+                self.btn_policy_override.config(state="disabled")
+        except Exception:
+            pass
+
+    def authorize_return_window_override(self):
+        if not self.sale or not self._return_policy.get("expired"):
+            return
+        password = simpledialog.askstring(
+            "Manager authorization",
+            "This receipt is outside its return/exchange period.\n\nEnter the manager password to approve this exception:",
+            show="*",
+            parent=self.winfo_toplevel(),
+        )
+        if password is None:
+            return
+        if not verify_mode_admin_password(password):
+            messagebox.showerror("Denied", "Manager authorization failed.", parent=self)
+            return
+        self._return_window_override_sale_id = int(self.sale.get("id") or 0)
+        self._refresh_return_policy_state()
+        self.status_var.set("Manager approved an exception for this receipt.")
         self._recalc_credit()
 
     def load_receipt(self):
@@ -13542,6 +13634,8 @@ class ReturnsPage(tk.Frame):
         self.items = list(items or [])
         self.return_map = {}
         self._today_price_by_item_id = {}
+        self._return_window_override_sale_id = None
+        self._refresh_return_policy_state()
 
         receipt_code = (sale.get("receipt_code") or "").strip() or str(sale["id"])
         self.sale_info_lbl.config(
@@ -13576,7 +13670,10 @@ class ReturnsPage(tk.Frame):
             ), tags=tags)
 
         self._recalc_credit()
-        self.status_var.set("Select items to return. Double click a row to mark full return.")
+        if self._return_policy.get("expired"):
+            self.status_var.set("This receipt is outside its return period. Manager authorization is required.")
+        else:
+            self.status_var.set("Select items to return. Double click a row to mark full return.")
 
     def _return_unit_price(self, it: dict) -> float:
         """Return unit price the customer actually paid (best effort).
@@ -13733,8 +13830,12 @@ class ReturnsPage(tk.Frame):
         except Exception:
             pending = 0.0
         try:
-            self.btn_confirm_return.config(state=("normal" if credit > 0.005 else "disabled"))
-            self.btn_start_exchange.config(state=("normal" if credit > 0.005 or pending > 0.005 else "disabled"))
+            return_allowed = self._return_window_allowed()
+            self.btn_confirm_return.config(state=("normal" if credit > 0.005 and return_allowed else "disabled"))
+            self.btn_start_exchange.config(
+                state=("normal" if return_allowed and (credit > 0.005 or pending > 0.005) else "disabled")
+            )
+            self.btn_setqty.config(state=("normal" if return_allowed else "disabled"))
         except Exception:
             pass
         return credit
@@ -13886,6 +13987,13 @@ class ReturnsPage(tk.Frame):
             if not self.sale:
                 messagebox.showinfo("Load receipt", "Scan a receipt first.")
                 return
+            if not self._return_window_allowed():
+                messagebox.showwarning(
+                    "Return period expired",
+                    return_policy_status_text(self.sale) + "\n\nUse Manager override to approve an exception.",
+                    parent=self,
+                )
+                return
 
             # Prevent double-click/spam creating multiple credits
             if getattr(self, "_processing_return", False):
@@ -13937,7 +14045,23 @@ class ReturnsPage(tk.Frame):
 
                 try:
                     # Save the return against the ORIGINAL sale (the original sale is NOT modified).
-                    rid, total_return = create_return(int(self.sale["id"]), returned_lines, notes=("Exchange" if as_exchange else "Return"))
+                    return_notes = "Exchange" if as_exchange else "Return"
+                    if (
+                        self._return_policy.get("expired")
+                        and int(self._return_window_override_sale_id or 0) == int(self.sale.get("id") or 0)
+                    ):
+                        approver = "Manager"
+                        try:
+                            shift = get_open_shift()
+                            approver = str(row_get(shift, "employee_name", "") or "Manager").strip() or "Manager"
+                        except Exception:
+                            pass
+                        return_notes = add_return_window_override(return_notes, approver)
+                    rid, total_return = create_return(
+                        int(self.sale["id"]),
+                        returned_lines,
+                        notes=return_notes,
+                    )
                 except Exception as e:
                     messagebox.showerror("Error", str(e))
                     return
@@ -14017,15 +14141,7 @@ class ReturnsPage(tk.Frame):
 
             finally:
                 self._processing_return = False
-                try:
-                    if hasattr(self, "btn_confirm_return"):
-                        self.btn_confirm_return.config(state="normal")
-                    if hasattr(self, "btn_start_exchange"):
-                        self.btn_start_exchange.config(state="normal")
-                    if hasattr(self, "btn_setqty"):
-                        self.btn_setqty.config(state="normal")
-                except Exception:
-                    pass
+                self._recalc_credit()
 
 # ---------------- OFFERS PAGE ----------------
 
@@ -14558,6 +14674,41 @@ class SettingsPage(tk.Frame):
         tk.Label(rate_row, text="Used for opening/closing drawer counts.", bg=UI.CARD, fg=UI.MUTED).pack(
             side="left", padx=(10, 0))
 
+        # -------- Return / Exchange Policy --------
+        try:
+            saved_return_days = int(get_return_exchange_days() or 0)
+        except Exception:
+            saved_return_days = 0
+        self.return_days_var = tk.StringVar(value=(str(saved_return_days) if saved_return_days > 0 else ""))
+
+        tk.Label(
+            body.inner,
+            text="Return / Exchange Period",
+            font=UI.FONT_MD,
+            bg=UI.CARD,
+            fg=UI.TEXT,
+        ).pack(anchor="w", pady=(18, 6))
+        return_row = tk.Frame(body.inner, bg=UI.CARD)
+        return_row.pack(fill="x")
+        tk.Label(return_row, text="Calendar days", bg=UI.CARD, fg=UI.TEXT).pack(side="left")
+        ttk.Entry(return_row, textvariable=self.return_days_var, width=10).pack(side="left", padx=(10, 8))
+        GhostButton(return_row, "14 days", lambda: self.return_days_var.set("14")).pack(side="left", padx=(0, 6))
+        GhostButton(return_row, "30 days", lambda: self.return_days_var.set("30")).pack(side="left", padx=(0, 6))
+        GhostButton(return_row, "No limit", lambda: self.return_days_var.set("")).pack(side="left")
+        tk.Label(
+            body.inner,
+            text=(
+                "Optional. Leave blank for the current unlimited behavior. "
+                "When set, each new receipt keeps that policy, prints its exact eligibility date, "
+                "and blocks late returns unless a manager approves an exception."
+            ),
+            font=UI.FONT_SM,
+            bg=UI.CARD,
+            fg=UI.MUTED,
+            wraplength=720,
+            justify="left",
+        ).pack(anchor="w", pady=(6, 0))
+
         # -------- Printer -
         pr_cfg = get_printer_config()
         bc_cfg = get_barcode_printer_config()
@@ -15076,6 +15227,11 @@ class SettingsPage(tk.Frame):
                 port = int((self.port_var.get() or "8000").strip())
             except Exception:
                 port = 8000
+            try:
+                return_days = normalize_return_window_days(self.return_days_var.get(), strict=True)
+            except ValueError as exc:
+                messagebox.showerror("Return / Exchange Period", str(exc))
+                return
 
             if mode == "host" and not (1 <= port <= 65535):
                 messagebox.showerror("Port", "Please enter a valid port (1-65535).")
@@ -15123,6 +15279,11 @@ class SettingsPage(tk.Frame):
                 self.lbp_rate_var.set(f"{rate:,}")
             except Exception:
                 messagebox.showerror("Exchange Rate", "Enter a valid whole-number LBP per $1 rate.")
+                return
+            try:
+                set_return_exchange_days(return_days)
+            except Exception as exc:
+                messagebox.showerror("Return / Exchange Period", f"Could not save the policy.\n{exc}")
                 return
             set_backend_config(mode=mode, server_url=url, host_port=port)
 

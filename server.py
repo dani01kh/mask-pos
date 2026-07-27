@@ -43,6 +43,7 @@ except Exception:
     pass
 
 from typing import List
+from return_policy import normalize_return_window_days
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -251,6 +252,7 @@ class OffersConfigIn(BaseModel):
     bundle_offers_enabled: bool | None = None
     bundle_offers_map: dict | None = None
     spin_wheel_prizes: list | None = None
+    return_exchange_days: int | None = None
 
 class SendDailyReportEmailIn(BaseModel):
     day: str
@@ -307,6 +309,7 @@ def _offers_config_payload() -> dict:
         "bundle_offers_enabled": bool(cfg.get("bundle_offers_enabled", True)),
         "bundle_offers_map": cfg.get("bundle_offers_map") or {},
         "spin_wheel_prizes": cfg.get("spin_wheel_prizes") or [],
+        "return_exchange_days": normalize_return_window_days(cfg.get("return_exchange_days", 0)),
     }
 
 
@@ -427,6 +430,8 @@ def api_set_offers_config(c: OffersConfigIn):
         cfg["bundle_offers_map"] = c.bundle_offers_map if isinstance(c.bundle_offers_map, dict) else {}
     if c.spin_wheel_prizes is not None:
         cfg["spin_wheel_prizes"] = c.spin_wheel_prizes if isinstance(c.spin_wheel_prizes, list) else []
+    if c.return_exchange_days is not None:
+        cfg["return_exchange_days"] = normalize_return_window_days(c.return_exchange_days, strict=True)
     _save_config(cfg)
     payload = _offers_config_payload()
     _cloud_enqueue("update", "config", "pos_config", payload)

@@ -1097,7 +1097,14 @@ def _apply_config_event(base_dir: Path, payload: dict) -> str:
         cfg = {}
 
     changed = 0
-    for key in ("seasonal_sale_enabled", "seasonal_sales_map", "bundle_offers_enabled", "bundle_offers_map", "spin_wheel_prizes"):
+    for key in (
+        "seasonal_sale_enabled",
+        "seasonal_sales_map",
+        "bundle_offers_enabled",
+        "bundle_offers_map",
+        "spin_wheel_prizes",
+        "return_exchange_days",
+    ):
         if key in payload:
             cfg[key] = payload.get(key)
             changed += 1

@@ -42,6 +42,7 @@ def _no_window_kwargs():
     return {}
 from pathlib import Path
 from typing import Tuple
+from return_policy import normalize_return_window_days
 
 def _runtime_base_dir() -> Path:
     """Folder where persistent files (pos.db, pos_config.json) should live."""
@@ -859,6 +860,7 @@ def _offers_config_payload() -> dict:
         "bundle_offers_enabled": bool(cfg.get("bundle_offers_enabled", True)),
         "bundle_offers_map": cfg.get("bundle_offers_map") or {},
         "spin_wheel_prizes": cfg.get("spin_wheel_prizes") or [],
+        "return_exchange_days": normalize_return_window_days(cfg.get("return_exchange_days", 0)),
     }
 
 
@@ -956,6 +958,32 @@ def set_store_subtitle(text: str) -> None:
     cfg = _load_config()
     cfg["store_subtitle"] = _clean_one_line(str(text or "Sports Wear")) or "Sports Wear"
     _save_config(cfg)
+
+
+# ---------------- RETURN / EXCHANGE POLICY ----------------
+
+def get_return_exchange_days() -> int:
+    """Return 0 for no deadline, otherwise the shared calendar-day window."""
+    if _MODE == "connect":
+        try:
+            value = _remote_get("/config/offers").get("return_exchange_days", 0)
+            return normalize_return_window_days(value)
+        except Exception:
+            return 0
+    cfg = _load_config()
+    return normalize_return_window_days(cfg.get("return_exchange_days", 0))
+
+
+def set_return_exchange_days(days) -> None:
+    """Save the shared return/exchange window; zero keeps the legacy unlimited behavior."""
+    normalized = normalize_return_window_days(days, strict=True)
+    if _MODE == "connect":
+        _remote_post("/config/offers", {"return_exchange_days": normalized})
+        return
+    cfg = _load_config()
+    cfg["return_exchange_days"] = normalized
+    _save_config(cfg)
+    _cloud_enqueue_config(_offers_config_payload())
 
 
 # ---------------- CURRENCY / CASH DRAWER ----------------

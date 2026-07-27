@@ -14,6 +14,7 @@ RIGHT_SAFE = 10 * mm
 from reportlab.graphics.barcode import code128
 
 from backend import get_store_subtitle
+from return_policy import return_policy_receipt_lines
 
 
 def _row_get(obj, key, default=None):
@@ -111,7 +112,7 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     # Estimate needed height
     header_lines = 8
     item_lines = max(0, len(items)) * 2
-    footer_lines = 6
+    footer_lines = 8
     barcode_block = 32 * mm
     min_h = 140 * mm
     est_h = (header_lines + item_lines + footer_lines) * line_h + barcode_block + 20 * mm
@@ -239,6 +240,11 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
         draw_center(f"Wheel prize: {wheel_prize}", bold=True, size=10)
 
     draw_left("")
+    policy_lines = return_policy_receipt_lines(sale)
+    for policy_line in policy_lines:
+        draw_center(policy_line, bold=True, size=9)
+    if policy_lines:
+        draw_left("")
     draw_center("Scan barcode below for exchange", size=9)
 
     # Barcode
@@ -293,7 +299,7 @@ def create_gift_receipt_pdf(shop_name: str, sale, items) -> Path:
 
     header_lines = 8
     item_lines = max(0, len(items)) * 1
-    footer_lines = 6
+    footer_lines = 8
     barcode_block = 32 * mm
     min_h = 130 * mm
     est_h = (header_lines + item_lines + footer_lines) * line_h + barcode_block + 18 * mm
@@ -341,7 +347,9 @@ def create_gift_receipt_pdf(shop_name: str, sale, items) -> Path:
             c.setPageSize((paper_w, paper_h))
 
     draw_left("-" * 42, size=10)
-    draw_center("For Exchange only ·", size=9)
+    draw_center("For exchange only", size=9)
+    for policy_line in return_policy_receipt_lines(sale):
+        draw_center(policy_line, bold=True, size=9)
     draw_center("")
 
     barcode_value = _barcode_value_for_sale(sale)

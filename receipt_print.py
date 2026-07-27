@@ -1,6 +1,7 @@
 import win32print
 
 from backend import get_store_subtitle
+from return_policy import return_policy_receipt_lines
 
 
 def _split_legacy(name: str) -> tuple[str, str]:
@@ -156,6 +157,10 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
         lines.append("")
         lines.append(f"Wheel prize: {wheel_prize}")
     lines.append("")
+    policy_lines = return_policy_receipt_lines(sale)
+    lines.extend(policy_lines)
+    if policy_lines:
+        lines.append("")
     lines.append("Thank you!")
     lines.append("")
     lines.append("")
