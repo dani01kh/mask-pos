@@ -224,6 +224,22 @@ def _save_pending_exchange_credit(amount: float, origin_sale_ids=None, return_id
         pass
 
 
+def _register_credit_after_sale(credit: float, applied_credit: float, bon_codes=None) -> float:
+    """Return the credit that should remain loaded in the cashier register.
+
+    A scanned bon belongs to one customer and must be unloaded when their sale
+    finishes. Any unused value already remains on the bon itself in the
+    database, ready to be scanned again later. Immediate exchange credit keeps
+    its previous session behavior so a customer can continue choosing items.
+    """
+    if bon_codes:
+        return 0.0
+    try:
+        return round(max(0.0, float(credit or 0.0) - float(applied_credit or 0.0)), 2)
+    except Exception:
+        return 0.0
+
+
 def _local_db_available_or_warn(action_name: str) -> bool:
     """Return True if local pos.db exists; in CONNECT mode, warn and return False.
     Some tools (like raw-SQL exports) only make sense on HOST/Standalone.
@@ -5661,7 +5677,11 @@ class CashierPage(tk.Frame):
                 self._wheel_prize_claimed = False
                 self._wheel_discount_pct = 0.0
                 self._wheel_receipt_label = ""
-                remaining_credit = round(max(0.0, credit - applied_credit), 2)
+                remaining_credit = _register_credit_after_sale(
+                    credit,
+                    applied_credit,
+                    getattr(self, "exchange_bon_codes", []),
+                )
                 self.set_exchange_credit_balance(remaining_credit)
                 try:
                     self._sync_bon_credit_balance()
@@ -5682,7 +5702,11 @@ class CashierPage(tk.Frame):
                     self._wheel_prize_claimed = False
                     self._wheel_discount_pct = 0.0
                     self._wheel_receipt_label = ""
-                    remaining_credit = round(max(0.0, credit - applied_credit), 2)
+                    remaining_credit = _register_credit_after_sale(
+                        credit,
+                        applied_credit,
+                        getattr(self, "exchange_bon_codes", []),
+                    )
                     self.set_exchange_credit_balance(remaining_credit)
                     try:
                         self._sync_bon_credit_balance()
