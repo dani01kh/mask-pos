@@ -1380,6 +1380,9 @@ class MaskPOS(tk.Tk):
         # connection UI state
         self._prev_connected = True
         self._disconnect_modal_shown = False
+        self._cloud_probe_running = False
+        self._cloud_probe_ready = False
+        self._cloud_probe_result = None
 
         self._build_layout()
         if UI.COMPACT:
@@ -1404,6 +1407,7 @@ class MaskPOS(tk.Tk):
         self._daily_report_email_last_attempt = ""
         self._daily_report_email_last_attempt_ts = 0.0
         self._daily_report_email_sending = False
+        self._daily_report_schedule_running = False
         self.after(5000, self._daily_report_email_tick)
         self._update_check_running = False
         self.after(15000, lambda: self.check_for_app_update(silent=True))
@@ -1801,7 +1805,9 @@ class MaskPOS(tk.Tk):
         except Exception:
             pass
         try:
-            backup_pos_db()
+            # Do not make the window wait on an off-site network upload.
+            # Scheduled background backups handle the off-site copy.
+            backup_pos_db(upload_offsite=False)
         except Exception:
             pass
         try:
@@ -2091,14 +2097,41 @@ class MaskPOS(tk.Tk):
                 now = time.time()
                 cached = getattr(self, "_cloud_status_cache", None)
                 last = float(getattr(self, "_cloud_status_last", 0.0) or 0.0)
-                if cached is None or (now - last) >= 5.0:
-                    try:
-                        cached = cloud_sync_status(probe=True)
-                    except Exception as e:
-                        cached = {"online": False, "pending": 0, "last_error": str(e)}
+                if bool(getattr(self, "_cloud_probe_ready", False)):
+                    cached = getattr(self, "_cloud_probe_result", None) or {
+                        "online": False,
+                        "pending": 0,
+                        "last_error": "Cloud status probe failed",
+                    }
                     self._cloud_status_cache = cached
                     self._cloud_status_last = now
+                    last = now
+                    self._cloud_probe_ready = False
 
+                # A weak connection can make a probe take several seconds.
+                # Keep network work off Tk's UI thread so scans and Enter still
+                # respond immediately.
+                if (cached is None or (now - last) >= 5.0) and not bool(
+                    getattr(self, "_cloud_probe_running", False)
+                ):
+                    self._cloud_probe_running = True
+
+                    def _probe_cloud_status():
+                        try:
+                            result = cloud_sync_status(probe=True)
+                        except Exception as e:
+                            result = {"online": False, "pending": 0, "last_error": str(e)}
+                        self._cloud_probe_result = result
+                        self._cloud_probe_ready = True
+                        self._cloud_probe_running = False
+
+                    threading.Thread(
+                        target=_probe_cloud_status,
+                        name="MaskPOS-cloud-status",
+                        daemon=True,
+                    ).start()
+
+                cached = cached or {"online": None, "pending": 0}
                 online = cached.get("online")
                 pending = int(cached.get("pending") or 0)
                 if hasattr(self, "conn_status_label") and self.conn_status_label:
@@ -2264,7 +2297,23 @@ class MaskPOS(tk.Tk):
                 return
             self._daily_report_email_last_attempt = attempt_key
             self._daily_report_email_last_attempt_ts = now_ts
-            self.send_daily_report_email_for_day(day, source="schedule", silent=True)
+            if bool(getattr(self, "_daily_report_schedule_running", False)):
+                return
+            self._daily_report_schedule_running = True
+
+            def _send_scheduled_report():
+                try:
+                    self.send_daily_report_email_for_day(day, source="schedule", silent=True)
+                finally:
+                    self._daily_report_schedule_running = False
+
+            # Report generation, SMTP, and host calls can all be slow. They
+            # must not pause checkout while the scheduled report is sent.
+            threading.Thread(
+                target=_send_scheduled_report,
+                name="MaskPOS-daily-report",
+                daemon=True,
+            ).start()
         finally:
             try:
                 self.after(30000, self._daily_report_email_tick)
@@ -2388,10 +2437,10 @@ class MaskPOS(tk.Tk):
                         pass
                     else:
                         try:
-                            self.cashier_page.invoke_primary_action()
+                            self.cashier_page.advance_checkout_with_enter()
                         except Exception:
                             pass
-                        return
+                        return "break"
 
                 if key == "Escape":
                     try:
@@ -2495,6 +2544,9 @@ class CashierPage(tk.Frame):
 
         self._processing_sale = False
         self._shift_locked = False
+        self._shift_probe_running = False
+        self._shift_probe_ready = False
+        self._shift_probe_result = None
         self._primary_enabled_requested = True
         self._primary_label = "Checkout"
         self._primary_cmd = self.checkout
@@ -2636,6 +2688,7 @@ class CashierPage(tk.Frame):
         UI.style_entry(self.scan_entry, bg="#ffffff")
         self.scan_entry.grid(row=0, column=1, sticky="ew", padx=(8, 8), ipady=(4 if UI.COMPACT else 7))
         self.scan_entry.bind("<Return>", self._scan_entry_return)
+        self.scan_entry.bind("<KP_Enter>", self._scan_entry_return)
 
         GhostButton(scan_row, "Reprint", self.open_reprint_popup).grid(row=0, column=2, sticky="e", padx=(0, 8))
         GhostButton(scan_row, "Quick item", self.add_quick_item).grid(row=0, column=3, sticky="e")
@@ -3315,28 +3368,41 @@ class CashierPage(tk.Frame):
     def _shift_lock_tick(self):
         """Disable checkout if no shift is open (cashier-proof hard lock)."""
         try:
-            open_shift_row = None
-            try:
-                open_shift_row = get_open_shift()
-            except Exception:
-                open_shift_row = None
+            if bool(getattr(self, "_shift_probe_ready", False)):
+                locked = getattr(self, "_shift_probe_result", None)
+                self._shift_probe_ready = False
+                if locked is not None:
+                    self._shift_locked = bool(locked)
 
-            locked = (open_shift_row is None)
-            self._shift_locked = bool(locked)
+                    if hasattr(self, "primary_action_btn") and self.primary_action_btn is not None:
+                        try:
+                            self._apply_primary_state()
+                        except Exception:
+                            pass
 
-            # Primary button is the final checkout action
-            if hasattr(self, "primary_action_btn") and self.primary_action_btn is not None:
-                try:
-                    self._apply_primary_state()
-                except Exception:
-                    pass
+                    if hasattr(self, "proceed_btn") and self.proceed_btn is not None:
+                        self.proceed_btn.config(state=("disabled" if locked else "normal"))
 
-            # If you have a separate 'Proceed' button, lock it too
-            if hasattr(self, "proceed_btn") and self.proceed_btn is not None:
-                if locked:
-                    self.proceed_btn.config(state="disabled")
-                else:
-                    self.proceed_btn.config(state="normal")
+            # A busy SQLite database or JOIN connection can take seconds.
+            # Probe in the background so the cashier UI never freezes.
+            if not bool(getattr(self, "_shift_probe_running", False)):
+                self._shift_probe_running = True
+
+                def _probe_shift():
+                    try:
+                        result = (get_open_shift() is None)
+                    except Exception:
+                        # Keep the last known lock state during a transient error.
+                        result = None
+                    self._shift_probe_result = result
+                    self._shift_probe_ready = True
+                    self._shift_probe_running = False
+
+                threading.Thread(
+                    target=_probe_shift,
+                    name="MaskPOS-shift-status",
+                    daemon=True,
+                ).start()
         finally:
             try:
                 self.after(900, self._shift_lock_tick)
@@ -3620,12 +3686,7 @@ class CashierPage(tk.Frame):
             return "break"
         if not raw_scan:
             try:
-                if getattr(self, "_stage", "cart") == "cart" and self.cart_lines:
-                    self._show_review_panel()
-                    if getattr(self, "_stage", "") == "review":
-                        self.invoke_primary_action()
-                else:
-                    self.invoke_primary_action()
+                self.advance_checkout_with_enter()
             except Exception:
                 pass
             return "break"
@@ -4750,6 +4811,24 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
 
+    def advance_checkout_with_enter(self):
+        """Give Enter one predictable meaning throughout the register.
+
+        From the cart, Enter opens payment after materializing and validating
+        the review. From payment, the next Enter completes the sale.
+        """
+        if getattr(self, "_processing_sale", False):
+            return
+        stage = str(getattr(self, "_stage", "cart") or "cart")
+        if stage == "cart":
+            if not self.cart_lines:
+                return
+            self._show_review_panel()
+            if str(getattr(self, "_stage", "") or "") == "review":
+                self.invoke_primary_action()
+            return
+        self.invoke_primary_action()
+
     def cancel_sale(self):
         # ESC should safely back out without breaking the primary button flow.
         # If cart is empty, just restore focus and ensure the primary action is in a sane state.
@@ -5738,6 +5817,7 @@ class CashierPage(tk.Frame):
             pass
 
         cash_e.bind("<Return>", lambda e: complete())
+        cash_e.bind("<KP_Enter>", lambda e: complete())
 
     def _select_gift_items(self, items):
         """Prompt user with a dialog to select which items and what quantities to include in the gift receipt.
