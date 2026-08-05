@@ -239,12 +239,15 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     # Totals: show discount line ONLY when a discount is applied
     draw_right(f"SUBTOTAL: ${pre_subtotal:.2f}", size=11)
     loyalty_discount = max(0.0, float(_row_get(sale, "loyalty_discount_amount", 0.0) or 0.0))
-    other_discount = max(0.0, round(discount_amt - loyalty_discount, 2))
+    points_discount = max(0.0, float(_row_get(sale, "loyalty_points_discount_amount", 0.0) or 0.0))
+    other_discount = max(0.0, round(discount_amt - loyalty_discount - points_discount, 2))
     if other_discount > 0.009:
         draw_right(f"DISCOUNT: -${other_discount:.2f}", size=11)
     if loyalty_discount > 0.009:
         loyalty_pct = float(_row_get(sale, "loyalty_discount_pct", 0.0) or 0.0)
         draw_right(f"LOYALTY ({loyalty_pct:g}%): -${loyalty_discount:.2f}", size=11)
+    if points_discount > 0.009:
+        draw_right(f"POINTS REWARD: -${points_discount:.2f}", size=11)
     if credit_amt > 0.009:
         draw_right(f"EXCHANGE CREDIT: -${credit_amt:.2f}", size=11)
     draw_right(f"TOTAL: ${total_due:.2f}", bold=True, size=13)
@@ -260,6 +263,9 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     if reward_message:
         draw_left("")
         draw_center(reward_message, bold=True, size=9)
+    points_redeemed = int(_row_get(sale, "loyalty_points_redeemed", 0) or 0)
+    if points_redeemed > 0:
+        draw_center(f"Used {points_redeemed} loyalty points", size=9)
 
     draw_left("")
     policy_lines = return_policy_receipt_lines(sale)

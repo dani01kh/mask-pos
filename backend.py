@@ -2565,13 +2565,26 @@ def get_loyalty_program():
     return _remote_get("/loyalty/program")
 
 
-def set_loyalty_program(enrollment_enabled, spend_threshold, discount_pct, benefit_uses=0, benefit_days=0):
+def set_loyalty_program(enrollment_enabled, spend_threshold, discount_pct, benefit_uses=0, benefit_days=0,
+                        program_type="DISCOUNT", points_per_dollar=1.0, points_threshold=100,
+                        points_reward_value=5.0, points_min_purchase=20.0,
+                        points_max_redemption=10.0, points_expiry_days=365,
+                        points_spend_per_point=1.0, points_reward_uses=1):
     payload = {
         "enrollment_enabled": bool(enrollment_enabled),
         "spend_threshold": float(spend_threshold),
         "discount_pct": float(discount_pct),
         "benefit_uses": int(benefit_uses or 0),
         "benefit_days": int(benefit_days or 0),
+        "program_type": str(program_type or "DISCOUNT"),
+        "points_per_dollar": float(points_per_dollar or 0),
+        "points_threshold": int(points_threshold or 0),
+        "points_reward_value": float(points_reward_value or 0),
+        "points_min_purchase": float(points_min_purchase or 0),
+        "points_max_redemption": float(points_max_redemption or 0),
+        "points_expiry_days": int(points_expiry_days or 0),
+        "points_spend_per_point": float(points_spend_per_point or 0),
+        "points_reward_uses": int(points_reward_uses or 0),
     }
     if _use_local_db():
         return _local().set_loyalty_program(**payload)
@@ -2612,12 +2625,14 @@ def get_customer_analytics(customer_id, sale_limit=500):
 
 def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes="",
                 customer_id=None, customer_phone="", loyalty_benefit_id=None,
-                loyalty_discount_pct=0.0, loyalty_discount_amount=0.0):
+                loyalty_discount_pct=0.0, loyalty_discount_amount=0.0,
+                loyalty_points_redeemed=0, loyalty_points_discount_amount=0.0):
     if _use_local_db():
         sale_id = _local().create_sale(
             cart_lines, payment_method, customer_name, order_discount_total, notes,
             customer_id, customer_phone, loyalty_benefit_id,
             loyalty_discount_pct, loyalty_discount_amount,
+            loyalty_points_redeemed, loyalty_points_discount_amount,
         )
         payload = {
             "sale_id": int(sale_id or 0),
@@ -2631,6 +2646,8 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             "loyalty_benefit_id": loyalty_benefit_id,
             "loyalty_discount_pct": loyalty_discount_pct,
             "loyalty_discount_amount": loyalty_discount_amount,
+            "loyalty_points_redeemed": loyalty_points_redeemed,
+            "loyalty_points_discount_amount": loyalty_points_discount_amount,
         }
         try:
             sale, items = _local().get_sale_receipt_data(sale_id)
@@ -2651,6 +2668,8 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
         "loyalty_benefit_id": loyalty_benefit_id,
         "loyalty_discount_pct": loyalty_discount_pct,
         "loyalty_discount_amount": loyalty_discount_amount,
+        "loyalty_points_redeemed": loyalty_points_redeemed,
+        "loyalty_points_discount_amount": loyalty_points_discount_amount,
     })
     return int(j.get("sale_id") or 0)
 

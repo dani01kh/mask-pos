@@ -185,6 +185,8 @@ class ReturnCreateIn(BaseModel):
     loyalty_benefit_id: int | None = None
     loyalty_discount_pct: float = 0.0
     loyalty_discount_amount: float = 0.0
+    loyalty_points_redeemed: int = 0
+    loyalty_points_discount_amount: float = 0.0
 
 class CustomerUpsertIn(BaseModel):
     phone: str
@@ -196,6 +198,15 @@ class LoyaltyProgramIn(BaseModel):
     discount_pct: float = 10.0
     benefit_uses: int = 3
     benefit_days: int = 30
+    program_type: str = "DISCOUNT"
+    points_per_dollar: float = 1.0
+    points_threshold: int = 100
+    points_reward_value: float = 5.0
+    points_min_purchase: float = 20.0
+    points_max_redemption: float = 10.0
+    points_expiry_days: int = 365
+    points_spend_per_point: float = 1.0
+    points_reward_uses: int = 1
 
 class ReturnVoidIn(BaseModel):
     return_id: int
@@ -612,6 +623,11 @@ def api_set_loyalty_program(p: LoyaltyProgramIn):
         return L.set_loyalty_program(
             p.enrollment_enabled, p.spend_threshold, p.discount_pct,
             p.benefit_uses, p.benefit_days,
+            p.program_type, p.points_per_dollar, p.points_threshold,
+            p.points_reward_value, p.points_min_purchase,
+            p.points_max_redemption, p.points_expiry_days,
+            p.points_spend_per_point,
+            p.points_reward_uses,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -662,6 +678,8 @@ def api_create_sale(s: SaleCreateIn):
             s.loyalty_benefit_id,
             s.loyalty_discount_pct,
             s.loyalty_discount_amount,
+            s.loyalty_points_redeemed,
+            s.loyalty_points_discount_amount,
         )
         _cloud_enqueue("create", "sale", sale_id, _sale_payload(
             sale_id,
@@ -675,6 +693,8 @@ def api_create_sale(s: SaleCreateIn):
             loyalty_benefit_id=s.loyalty_benefit_id,
             loyalty_discount_pct=s.loyalty_discount_pct,
             loyalty_discount_amount=s.loyalty_discount_amount,
+            loyalty_points_redeemed=s.loyalty_points_redeemed,
+            loyalty_points_discount_amount=s.loyalty_points_discount_amount,
         ))
         return {"sale_id": int(sale_id)}
     except ValueError as e:

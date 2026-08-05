@@ -157,13 +157,19 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
         loyalty_discount = max(0.0, float(sale.get("loyalty_discount_amount", 0.0) or 0.0))
     except Exception:
         loyalty_discount = 0.0
-    other_discount = max(0.0, round(discount_amt - loyalty_discount, 2))
-    if other_discount > 0.009 or loyalty_discount > 0.009:
+    try:
+        points_discount = max(0.0, float(sale.get("loyalty_points_discount_amount", 0.0) or 0.0))
+    except Exception:
+        points_discount = 0.0
+    other_discount = max(0.0, round(discount_amt - loyalty_discount - points_discount, 2))
+    if other_discount > 0.009 or loyalty_discount > 0.009 or points_discount > 0.009:
         lines.append(f"SUBTOTAL: ${pre_subtotal:.2f}")
     if other_discount > 0.009:
         lines.append(f"DISCOUNT: -${other_discount:.2f}")
     if loyalty_discount > 0.009:
         lines.append(f"LOYALTY ({float(sale.get('loyalty_discount_pct', 0) or 0):g}%): -${loyalty_discount:.2f}")
+    if points_discount > 0.009:
+        lines.append(f"POINTS REWARD: -${points_discount:.2f}")
     if credit_amt > 0.009:
         lines.append(f"EXCHANGE CREDIT: -${credit_amt:.2f}")
     lines.append(f"TOTAL: ${sale_total:.2f}")
@@ -179,6 +185,9 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     if reward_message:
         lines.append("")
         lines.append(reward_message)
+    points_redeemed = int(sale.get("loyalty_points_redeemed", 0) or 0)
+    if points_redeemed > 0:
+        lines.append(f"Used {points_redeemed} loyalty points")
     lines.append("")
     policy_lines = return_policy_receipt_lines(sale)
     lines.extend(policy_lines)

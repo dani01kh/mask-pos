@@ -109,6 +109,34 @@ def _ensure_customer_loyalty_schema(cur):
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_customers_name ON customers(name)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_loyalty_customer ON customer_loyalty_benefits(customer_id, activated_at DESC)")
+    _ensure_column(cur, "customers", "points_balance", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(cur, "customers", "points_expires_at", "TEXT")
+    _ensure_column(cur, "loyalty_program", "program_type", "TEXT NOT NULL DEFAULT 'DISCOUNT'")
+    _ensure_column(cur, "loyalty_program", "points_per_dollar", "REAL NOT NULL DEFAULT 1")
+    _ensure_column(cur, "loyalty_program", "points_spend_per_point", "REAL NOT NULL DEFAULT 1")
+    _ensure_column(cur, "loyalty_program", "points_threshold", "INTEGER NOT NULL DEFAULT 100")
+    _ensure_column(cur, "loyalty_program", "points_reward_value", "REAL NOT NULL DEFAULT 5")
+    _ensure_column(cur, "loyalty_program", "points_min_purchase", "REAL NOT NULL DEFAULT 20")
+    _ensure_column(cur, "loyalty_program", "points_max_redemption", "REAL NOT NULL DEFAULT 10")
+    _ensure_column(cur, "loyalty_program", "points_expiry_days", "INTEGER NOT NULL DEFAULT 365")
+    _ensure_column(cur, "loyalty_program", "points_reward_uses", "INTEGER NOT NULL DEFAULT 1")
+    _ensure_column(cur, "customer_loyalty_benefits", "reward_source", "TEXT NOT NULL DEFAULT 'PURCHASE_THRESHOLD'")
+    _ensure_column(cur, "customer_loyalty_benefits", "points_cost", "INTEGER NOT NULL DEFAULT 0")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS customer_points_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER NOT NULL,
+            sale_id INTEGER,
+            return_id INTEGER,
+            created_at TEXT NOT NULL,
+            points_delta INTEGER NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY(customer_id) REFERENCES customers(id),
+            FOREIGN KEY(sale_id) REFERENCES sales(id),
+            FOREIGN KEY(return_id) REFERENCES returns(id)
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_points_customer ON customer_points_ledger(customer_id, created_at DESC)")
 
 
 def _backfill_cash_shift_daily_numbers(cur):
@@ -407,6 +435,9 @@ def init_db():
         _ensure_column(cur, "sales", "loyalty_discount_amount", "REAL NOT NULL DEFAULT 0")
         _ensure_column(cur, "sales", "loyalty_earned_benefit_id", "INTEGER")
         _ensure_column(cur, "sales", "loyalty_reward_message", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(cur, "sales", "loyalty_points_earned", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sales", "loyalty_points_redeemed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sales", "loyalty_points_discount_amount", "REAL NOT NULL DEFAULT 0")
 
         # Sale-item accounting columns for correct prorated returns
         _ensure_column(cur, "sale_items", "gross_line_total", "REAL NOT NULL DEFAULT 0")
@@ -1442,6 +1473,10 @@ def init_db():
         _ensure_column(cur, "sales", "loyalty_discount_amount", "REAL NOT NULL DEFAULT 0")
         _ensure_column(cur, "sales", "loyalty_earned_benefit_id", "INTEGER")
         _ensure_column(cur, "sales", "loyalty_reward_message", "TEXT NOT NULL DEFAULT ''")
+
+        _ensure_column(cur, "sales", "loyalty_points_earned", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sales", "loyalty_points_redeemed", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sales", "loyalty_points_discount_amount", "REAL NOT NULL DEFAULT 0")
 
         # Net line amounts are required for accurate discounted returns.
         _ensure_column(cur, "sale_items", "gross_line_total", "REAL NOT NULL DEFAULT 0")
@@ -3192,7 +3227,11 @@ def _reconcile_earned_loyalty_after_returns_cur(cur, sale_id):
         (int(sale_id),),
     ).fetchone()[0]
     qualifying = float(sale["subtotal"] or sale["total_amount"] or 0.0) - float(returned_total or 0.0)
-    if qualifying + 0.005 < float(benefit["spend_threshold"] or 0.0):
+    source = str(benefit["reward_source"] or "PURCHASE_THRESHOLD")
+    original_total = float(sale["subtotal"] or sale["total_amount"] or 0.0)
+    if source == "POINTS" and original_total > 0 and float(returned_total or 0.0) + 0.005 >= original_total:
+        status = "REVOKED"
+    elif qualifying + 0.005 < float(benefit["spend_threshold"] or 0.0):
         status = "REVOKED"
     elif benefit["expires_at"] and str(benefit["expires_at"]) < _now_iso():
         status = "EXPIRED"
@@ -3201,6 +3240,86 @@ def _reconcile_earned_loyalty_after_returns_cur(cur, sale_id):
     else:
         status = "ACTIVE"
     cur.execute("UPDATE customer_loyalty_benefits SET status=? WHERE id=?", (status, int(earned_id)))
+
+
+def _change_customer_points_cur(cur, customer_id, delta, reason, sale_id=None, return_id=None):
+    if not customer_id or int(delta or 0) == 0:
+        return 0
+    customer = _refresh_customer_points(cur, int(customer_id))
+    if not customer:
+        return 0
+    before = int(customer["points_balance"] or 0)
+    after = max(0, before + int(delta))
+    actual = after - before
+    if actual == 0:
+        return 0
+    cur.execute("UPDATE customers SET points_balance=?, updated_at=? WHERE id=?",
+                (after, _now_iso(), int(customer_id)))
+    cur.execute(
+        """INSERT INTO customer_points_ledger
+           (customer_id,sale_id,return_id,created_at,points_delta,reason)
+           VALUES (?,?,?,?,?,?)""",
+        (int(customer_id), sale_id, return_id, _now_iso(), actual, str(reason or "")),
+    )
+    return actual
+
+
+def _apply_points_return_adjustment_cur(cur, sale, return_id):
+    if not sale or not sale["customer_id"]:
+        return
+    base = float(sale["subtotal"] or sale["total_amount"] or 0.0)
+    if base <= 0:
+        return
+    cumulative = float(cur.execute(
+        "SELECT COALESCE(SUM(total_return_amount),0) FROM returns WHERE original_sale_id=? AND COALESCE(is_voided,0)=0",
+        (int(sale["id"]),),
+    ).fetchone()[0] or 0.0)
+    ratio = min(1.0, max(0.0, cumulative / base))
+    earned = int(sale["loyalty_points_earned"] or 0)
+    redeemed = int(sale["loyalty_points_redeemed"] or 0)
+    earned_benefit = None
+    if sale["loyalty_earned_benefit_id"]:
+        earned_benefit = cur.execute(
+            "SELECT reward_source FROM customer_loyalty_benefits WHERE id=?",
+            (int(sale["loyalty_earned_benefit_id"]),),
+        ).fetchone()
+    reversed_so_far = -int(cur.execute(
+        """SELECT COALESCE(SUM(points_delta),0) FROM customer_points_ledger
+           WHERE sale_id=? AND reason='Return reversed earned points'""", (int(sale["id"]),)
+    ).fetchone()[0] or 0)
+    restored_so_far = int(cur.execute(
+        """SELECT COALESCE(SUM(points_delta),0) FROM customer_points_ledger
+           WHERE sale_id=? AND reason='Return restored redeemed points'""", (int(sale["id"]),)
+    ).fetchone()[0] or 0)
+    reverse_now = max(0, int(math.floor(earned * ratio + 1e-9)) - reversed_so_far)
+    restore_target = int(redeemed if (earned_benefit and str(earned_benefit["reward_source"] or "") == "POINTS" and ratio >= 0.999999)
+                         else math.floor(redeemed * ratio + 1e-9))
+    restore_now = max(0, restore_target - restored_so_far)
+    if reverse_now:
+        _change_customer_points_cur(cur, sale["customer_id"], -reverse_now,
+                                    "Return reversed earned points", int(sale["id"]), int(return_id))
+    if restore_now:
+        _change_customer_points_cur(cur, sale["customer_id"], restore_now,
+                                    "Return restored redeemed points", int(sale["id"]), int(return_id))
+
+
+def _void_points_return_adjustments_cur(cur, return_ids):
+    ids = [int(x) for x in (return_ids or []) if int(x or 0) > 0]
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    rows = cur.execute(
+        f"""SELECT customer_id, COALESCE(SUM(points_delta),0) AS delta
+            FROM customer_points_ledger WHERE return_id IN ({placeholders}) GROUP BY customer_id""",
+        tuple(ids),
+    ).fetchall()
+    for row in rows:
+        customer = _refresh_customer_points(cur, int(row["customer_id"]))
+        if customer:
+            balance = max(0, int(customer["points_balance"] or 0) - int(row["delta"] or 0))
+            cur.execute("UPDATE customers SET points_balance=?, updated_at=? WHERE id=?",
+                        (balance, _now_iso(), int(row["customer_id"])))
+    cur.execute(f"DELETE FROM customer_points_ledger WHERE return_id IN ({placeholders})", tuple(ids))
 
 
 def get_sale_detail_with_returns(sale_id: int):
@@ -3403,6 +3522,7 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
         # If returns reduce the original qualifying purchase below its saved
         # threshold, stop any remaining reward earned by that receipt.
         _reconcile_earned_loyalty_after_returns_cur(cur, original_sale_id)
+        _apply_points_return_adjustment_cur(cur, original_sale, return_id)
 
         conn.commit()
         return return_id, float(total_return)
@@ -4032,6 +4152,7 @@ def void_return(return_id: int, notes: str = ""):
             )
         except Exception:
             pass
+        _void_points_return_adjustments_cur(cur, [int(return_id)])
         _reconcile_earned_loyalty_after_returns_cur(cur, int(ret["original_sale_id"]))
         conn.commit()
         return {
@@ -4142,6 +4263,7 @@ def reset_returns_for_sale(original_sale_id: int, notes: str = ""):
             )
         except Exception:
             pass
+        _void_points_return_adjustments_cur(cur, return_ids)
         _reconcile_earned_loyalty_after_returns_cur(cur, int(original_sale_id))
         conn.commit()
         return {
@@ -4182,6 +4304,27 @@ def _reverse_loyalty_for_sale_cur(cur, sale, deleting=False):
             )
         else:
             cur.execute("UPDATE customer_loyalty_benefits SET status='REVOKED' WHERE id=?", (int(earned_id),))
+    customer_id = sale["customer_id"] if "customer_id" in keys else None
+    if customer_id:
+        point_rows = cur.execute(
+            """SELECT id, points_delta FROM customer_points_ledger
+               WHERE sale_id=? AND return_id IS NULL""", (int(sale["id"]),)
+        ).fetchall()
+        net_delta = sum(int(r["points_delta"] or 0) for r in point_rows)
+        if net_delta:
+            customer = _refresh_customer_points(cur, int(customer_id))
+            if customer:
+                balance = max(0, int(customer["points_balance"] or 0) - net_delta)
+                cur.execute("UPDATE customers SET points_balance=?, updated_at=? WHERE id=?",
+                            (balance, _now_iso(), int(customer_id)))
+        if deleting:
+            cur.execute("DELETE FROM customer_points_ledger WHERE sale_id=?", (int(sale["id"]),))
+        elif net_delta:
+            cur.execute(
+                """INSERT INTO customer_points_ledger
+                   (customer_id,sale_id,created_at,points_delta,reason) VALUES (?,?,?,?,?)""",
+                (int(customer_id), int(sale["id"]), _now_iso(), -net_delta, "Sale voided"),
+            )
 
 def void_sale(sale_id, reason="", voided_by="", restore_stock=True):
     """Void a sale in place and restore its outstanding stock exactly once."""
@@ -4700,7 +4843,11 @@ def get_loyalty_program():
         return dict(row) if row else {}
 
 
-def set_loyalty_program(enrollment_enabled, spend_threshold, discount_pct, benefit_uses=0, benefit_days=0):
+def set_loyalty_program(enrollment_enabled, spend_threshold, discount_pct, benefit_uses=0, benefit_days=0,
+                        program_type="DISCOUNT", points_per_dollar=1.0, points_threshold=100,
+                        points_reward_value=5.0, points_min_purchase=20.0,
+                        points_max_redemption=10.0, points_expiry_days=365,
+                        points_spend_per_point=1.0, points_reward_uses=1):
     threshold = round(float(spend_threshold or 0), 2)
     pct = round(float(discount_pct or 0), 2)
     uses = int(benefit_uses or 0)
@@ -4711,21 +4858,52 @@ def set_loyalty_program(enrollment_enabled, spend_threshold, discount_pct, benef
         raise ValueError("Discount must be greater than 0 and no more than 100%.")
     if uses < 0 or days < 0:
         raise ValueError("Uses and days cannot be negative. Use 0 for unlimited.")
+    mode = str(program_type or "DISCOUNT").strip().upper()
+    if mode not in ("DISCOUNT", "POINTS"):
+        raise ValueError("Reward system must be Automatic Discount or Points.")
+    ppd = float(points_per_dollar or 0)
+    point_threshold = int(points_threshold or 0)
+    reward_value = round(float(points_reward_value or 0), 2)
+    min_purchase = round(max(0.0, float(points_min_purchase or 0)), 2)
+    max_redemption = round(max(0.0, float(points_max_redemption or 0)), 2)
+    expiry_days = int(points_expiry_days or 0)
+    spend_per_point = float(points_spend_per_point or 0)
+    point_reward_uses = int(points_reward_uses or 0)
+    if ppd <= 0 or spend_per_point <= 0 or point_threshold <= 0 or reward_value <= 0 or reward_value > 100:
+        raise ValueError("Point earning value and threshold must be positive, and the reward discount must be 1-100%.")
+    if expiry_days < 0:
+        raise ValueError("Points expiry cannot be negative. Use 0 for no expiry.")
+    if point_reward_uses < 0:
+        raise ValueError("Points reward uses cannot be negative. Use 0 for unlimited.")
     with get_conn() as conn:
         conn.execute(
             """
             INSERT INTO loyalty_program
-                (id, enrollment_enabled, spend_threshold, discount_pct, benefit_uses, benefit_days, updated_at)
-            VALUES (1, ?, ?, ?, ?, ?, ?)
+                (id, enrollment_enabled, spend_threshold, discount_pct, benefit_uses, benefit_days, updated_at,
+                 program_type, points_per_dollar, points_threshold, points_reward_value,
+                 points_min_purchase, points_max_redemption, points_expiry_days, points_spend_per_point,
+                 points_reward_uses)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 enrollment_enabled=excluded.enrollment_enabled,
                 spend_threshold=excluded.spend_threshold,
                 discount_pct=excluded.discount_pct,
                 benefit_uses=excluded.benefit_uses,
                 benefit_days=excluded.benefit_days,
-                updated_at=excluded.updated_at
+                updated_at=excluded.updated_at,
+                program_type=excluded.program_type,
+                points_per_dollar=excluded.points_per_dollar,
+                points_threshold=excluded.points_threshold,
+                points_reward_value=excluded.points_reward_value,
+                points_min_purchase=excluded.points_min_purchase,
+                points_max_redemption=excluded.points_max_redemption,
+                points_expiry_days=excluded.points_expiry_days
+                ,points_spend_per_point=excluded.points_spend_per_point
+                ,points_reward_uses=excluded.points_reward_uses
             """,
-            (int(bool(enrollment_enabled)), threshold, pct, uses, days, _now_iso()),
+            (int(bool(enrollment_enabled)), threshold, pct, uses, days, _now_iso(), mode,
+             ppd, point_threshold, reward_value, min_purchase, max_redemption, expiry_days, spend_per_point,
+             point_reward_uses),
         )
     return get_loyalty_program()
 
@@ -4766,15 +4944,45 @@ def upsert_customer(phone, name=""):
     return get_customer(customer_id)
 
 
+def _refresh_customer_points(cur, customer_id):
+    customer = cur.execute("SELECT * FROM customers WHERE id=?", (int(customer_id),)).fetchone()
+    if not customer:
+        return None
+    balance = int(customer["points_balance"] or 0)
+    expires_at = customer["points_expires_at"]
+    if balance > 0 and expires_at and str(expires_at) < _now_iso():
+        cur.execute(
+            "INSERT INTO customer_points_ledger(customer_id,created_at,points_delta,reason) VALUES (?,?,?,?)",
+            (int(customer_id), _now_iso(), -balance, "Points expired"),
+        )
+        cur.execute("UPDATE customers SET points_balance=0, points_expires_at=NULL, updated_at=? WHERE id=?",
+                    (_now_iso(), int(customer_id)))
+        customer = cur.execute("SELECT * FROM customers WHERE id=?", (int(customer_id),)).fetchone()
+    return customer
+
+
 def get_customer_loyalty_status(customer_id):
     with get_conn() as conn:
         cur = conn.cursor()
         benefit = _active_loyalty_benefit(cur, int(customer_id))
-        conn.commit()
         program = cur.execute("SELECT * FROM loyalty_program WHERE id = 1").fetchone()
+        customer = _refresh_customer_points(cur, int(customer_id))
+        balance = int(customer["points_balance"] or 0) if customer else 0
+        threshold = int(program["points_threshold"] or 100) if program else 100
+        reward_value = float(program["points_reward_value"] or 0) if program else 0.0
+        available_blocks = balance // threshold if threshold > 0 else 0
+        available_value = reward_value if available_blocks > 0 else 0.0
+        conn.commit()
         return {
             "program": dict(program) if program else {},
             "benefit": dict(benefit) if benefit else None,
+            "points": {
+                "balance": balance,
+                "expires_at": customer["points_expires_at"] if customer else None,
+                "available_reward": available_value,
+                "available_reward_pct": available_value,
+                "available_blocks": available_blocks,
+            },
         }
 
 
@@ -4784,6 +4992,8 @@ def list_customers(query="", active_only=False, limit=500):
     with get_conn() as conn:
         cur = conn.cursor()
         _refresh_loyalty_statuses(cur)
+        for customer_row in cur.execute("SELECT id FROM customers").fetchall():
+            _refresh_customer_points(cur, int(customer_row["id"]))
         rows = cur.execute(
             """
             SELECT c.*,
@@ -4796,6 +5006,7 @@ def list_customers(query="", active_only=False, limit=500):
                    MAX(CASE WHEN b.status='ACTIVE' THEN b.discount_pct END) AS active_discount_pct,
                    MAX(CASE WHEN b.status='ACTIVE' THEN b.expires_at END) AS benefit_expires_at
             FROM customers c
+            CROSS JOIN loyalty_program lp
             LEFT JOIN sales s ON s.customer_id=c.id
             LEFT JOIN (
                 SELECT original_sale_id, SUM(total_return_amount) AS returned_amount
@@ -4804,7 +5015,8 @@ def list_customers(query="", active_only=False, limit=500):
             LEFT JOIN customer_loyalty_benefits b ON b.customer_id=c.id AND b.status='ACTIVE'
             WHERE (?='' OR c.name LIKE ? OR c.phone_e164 LIKE ?)
             GROUP BY c.id
-            HAVING (?=0 OR active_benefit_id IS NOT NULL)
+            HAVING (?=0 OR active_benefit_id IS NOT NULL OR
+                    (lp.enrollment_enabled=1 AND UPPER(lp.program_type)='POINTS' AND c.points_balance>=lp.points_threshold))
             ORDER BY COALESCE(last_purchase_at,c.created_at) DESC
             LIMIT ?
             """,
@@ -4819,7 +5031,7 @@ def get_customer_analytics(customer_id, sale_limit=500):
     with get_conn() as conn:
         cur = conn.cursor()
         _refresh_loyalty_statuses(cur, customer_id)
-        customer = cur.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone()
+        customer = _refresh_customer_points(cur, customer_id)
         if not customer:
             raise ValueError("Customer not found.")
         summary = cur.execute(
@@ -4829,7 +5041,7 @@ def get_customer_analytics(customer_id, sale_limit=500):
                    COALESCE(SUM(COALESCE(rr.returned_amount,0)),0) AS total_returned,
                    COALESCE(SUM(MAX(0,s.total_amount-COALESCE(rr.returned_amount,0))),0) AS total_spent,
                    COALESCE(AVG(MAX(0,s.total_amount-COALESCE(rr.returned_amount,0))),0) AS average_purchase,
-                   COALESCE(SUM(s.loyalty_discount_amount),0) AS loyalty_savings,
+                   COALESCE(SUM(s.loyalty_discount_amount+s.loyalty_points_discount_amount),0) AS loyalty_savings,
                    MIN(s.created_at) AS first_purchase_at, MAX(s.created_at) AS last_purchase_at
             FROM sales s
             LEFT JOIN (
@@ -4848,12 +5060,17 @@ def get_customer_analytics(customer_id, sale_limit=500):
             """SELECT * FROM customer_loyalty_benefits WHERE customer_id=? ORDER BY id DESC""",
             (customer_id,),
         ).fetchall()
+        points_ledger = cur.execute(
+            """SELECT * FROM customer_points_ledger WHERE customer_id=? ORDER BY id DESC LIMIT 1000""",
+            (customer_id,),
+        ).fetchall()
         conn.commit()
         return {
             "customer": dict(customer),
             "summary": dict(summary),
             "sales": [dict(r) for r in sales],
             "benefits": [dict(r) for r in benefits],
+            "points_ledger": [dict(r) for r in points_ledger],
         }
 
 
@@ -4861,7 +5078,8 @@ def get_customer_analytics(customer_id, sale_limit=500):
 
 def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes="",
                 customer_id=None, customer_phone="", loyalty_benefit_id=None,
-                loyalty_discount_pct=0.0, loyalty_discount_amount=0.0):
+                loyalty_discount_pct=0.0, loyalty_discount_amount=0.0,
+                loyalty_points_redeemed=0, loyalty_points_discount_amount=0.0):
     if not cart_lines:
         raise ValueError("Cannot create sale with empty cart")
 
@@ -4904,6 +5122,8 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
                 customer_name = clean_name
 
         active_benefit_before = _active_loyalty_benefit(cur, customer_id) if customer_row else None
+        program = cur.execute("SELECT * FROM loyalty_program WHERE id=1").fetchone()
+        points_customer = _refresh_customer_points(cur, customer_id) if customer_row else None
         applied_benefit = None
         try:
             loyalty_discount_pct = max(0.0, min(100.0, float(loyalty_discount_pct or 0.0)))
@@ -4918,6 +5138,12 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             expected_pct = float(applied_benefit["discount_pct"] or 0.0)
             if abs(expected_pct - loyalty_discount_pct) > 0.01:
                 raise ValueError("The loyalty discount changed. Return to review and try again.")
+        try:
+            loyalty_points_redeemed = max(0, int(loyalty_points_redeemed or 0))
+            loyalty_points_discount_amount = max(0.0, round(float(loyalty_points_discount_amount or 0.0), 2))
+        except Exception:
+            loyalty_points_redeemed = 0
+            loyalty_points_discount_amount = 0.0
 
         def _line_total(l):
             if l.get("line_total") is not None:
@@ -4930,6 +5156,25 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
 
         line_subtotals = [float(_line_total(l) or 0.0) for l in cart_lines]
         subtotal = sum(line_subtotals)
+
+        if loyalty_points_redeemed or loyalty_points_discount_amount:
+            if not customer_row or not program or not int(program["enrollment_enabled"] or 0):
+                raise ValueError("The points program is not active.")
+            if str(program["program_type"] or "DISCOUNT").upper() != "POINTS" or active_benefit_before:
+                raise ValueError("Points cannot be used while an automatic discount is active.")
+            point_threshold = int(program["points_threshold"] or 0)
+            reward_value = float(program["points_reward_value"] or 0.0)
+            if point_threshold <= 0 or loyalty_points_redeemed != point_threshold:
+                raise ValueError("The selected points amount is invalid.")
+            pre_points_total = round(subtotal + loyalty_points_discount_amount, 2)
+            expected_total = float(math.ceil(max(0.0, pre_points_total * (1.0 - reward_value / 100.0)) - 1e-9))
+            expected_value = round(pre_points_total - min(pre_points_total, expected_total), 2)
+            if abs(expected_value - loyalty_points_discount_amount) > 0.01:
+                raise ValueError("The points reward value changed. Return to review and try again.")
+            if loyalty_points_discount_amount > pre_points_total + 0.005:
+                raise ValueError("The points reward cannot exceed the purchase total.")
+            if int(points_customer["points_balance"] or 0) < loyalty_points_redeemed:
+                raise ValueError("The customer no longer has enough points.")
 
         # order_discount_total is a real discount (seasonal/manual). Exchange credit is tracked separately via notes.
         try:
@@ -5144,6 +5389,8 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             "loyalty_benefit_id": int(applied_benefit["id"]) if applied_benefit else None,
             "loyalty_discount_pct": float(loyalty_discount_pct if applied_benefit else 0.0),
             "loyalty_discount_amount": float(loyalty_discount_amount if applied_benefit else 0.0),
+            "loyalty_points_redeemed": int(loyalty_points_redeemed),
+            "loyalty_points_discount_amount": float(loyalty_points_discount_amount),
         }
 
         insert_cols = [c for c in values_map.keys() if c in sales_cols]
@@ -5178,13 +5425,73 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
                 (new_uses, new_status, int(applied_benefit["id"])),
             )
 
+        points_earned = 0
+        if customer_row and program and int(program["enrollment_enabled"] or 0) == 1 \
+                and str(program["program_type"] or "DISCOUNT").upper() == "POINTS" \
+                and (active_benefit_before is None or str(active_benefit_before["reward_source"] or "") == "POINTS"):
+            old_balance = int(points_customer["points_balance"] or 0) if points_customer else 0
+            balance = old_balance
+            if loyalty_points_redeemed > 0:
+                balance -= int(loyalty_points_redeemed)
+                cur.execute(
+                    """INSERT INTO customer_points_ledger
+                       (customer_id,sale_id,created_at,points_delta,reason) VALUES (?,?,?,?,?)""",
+                    (int(customer_id), sale_id, created_at, -int(loyalty_points_redeemed), "Points redeemed"),
+                )
+            spend_per_point = float(program["points_spend_per_point"] or 1.0)
+            points_earned = max(0, int(math.floor(float(subtotal) / spend_per_point + 1e-9)))
+            expires_at = points_customer["points_expires_at"] if points_customer else None
+            if points_earned > 0:
+                balance += points_earned
+                expiry_days = int(program["points_expiry_days"] or 0)
+                expires_at = None if expiry_days <= 0 else (
+                    datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S") + timedelta(days=expiry_days)
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                cur.execute(
+                    """INSERT INTO customer_points_ledger
+                       (customer_id,sale_id,created_at,points_delta,reason) VALUES (?,?,?,?,?)""",
+                    (int(customer_id), sale_id, created_at, points_earned, "Points earned"),
+                )
+            cur.execute(
+                "UPDATE customers SET points_balance=?, points_expires_at=?, updated_at=? WHERE id=?",
+                (max(0, balance), expires_at, created_at, int(customer_id)),
+            )
+            if "loyalty_points_earned" in sales_cols:
+                earned_message = f"Earned {points_earned} loyalty point{'s' if points_earned != 1 else ''}" if points_earned > 0 else ""
+                cur.execute(
+                    "UPDATE sales SET loyalty_points_earned=?, loyalty_reward_message=? WHERE id=?",
+                    (points_earned, earned_message, sale_id),
+                )
+            if loyalty_points_redeemed > 0:
+                reward_uses = int(program["points_reward_uses"] or 0)
+                uses_limit = reward_uses if reward_uses > 0 else None
+                reward_status = "USED" if uses_limit == 1 else "ACTIVE"
+                reward_cur = cur.execute(
+                    """
+                    INSERT INTO customer_loyalty_benefits
+                        (customer_id,activated_at,expires_at,uses_limit,uses_used,discount_pct,
+                         spend_threshold,source_sale_id,status,reward_source,points_cost)
+                    VALUES (?, ?, NULL, ?, 1, ?, 0, ?, ?, 'POINTS', ?)
+                    """,
+                    (int(customer_id), created_at, uses_limit, float(program["points_reward_value"] or 0.0),
+                     sale_id, reward_status, int(loyalty_points_redeemed)),
+                )
+                uses_text = "unlimited purchases" if reward_uses <= 0 else f"{reward_uses} purchase{'s' if reward_uses != 1 else ''}"
+                reward_message = f"Points unlocked {float(program['points_reward_value'] or 0):g}% off {uses_text}"
+                if points_earned > 0:
+                    reward_message += f"; earned {points_earned} points"
+                cur.execute(
+                    "UPDATE sales SET loyalty_earned_benefit_id=?, loyalty_reward_message=? WHERE id=?",
+                    (int(reward_cur.lastrowid), reward_message, sale_id),
+                )
+
         # A purchase made while a benefit was active never renews it—even if
         # this purchase consumes its final use. A new benefit can only be earned
         # when no benefit was active at the start of checkout.
         if customer_row and active_benefit_before is None:
-            program = cur.execute("SELECT * FROM loyalty_program WHERE id=1").fetchone()
             qualifying_amount = round(float(subtotal) + float(loyalty_discount_amount or 0.0), 2)
             if (program and int(program["enrollment_enabled"] or 0) == 1
+                    and str(program["program_type"] or "DISCOUNT").upper() == "DISCOUNT"
                     and qualifying_amount + 0.005 >= float(program["spend_threshold"] or 0.0)):
                 days = int(program["benefit_days"] or 0)
                 uses = int(program["benefit_uses"] or 0)

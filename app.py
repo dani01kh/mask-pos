@@ -2566,6 +2566,9 @@ class CashierPage(tk.Frame):
         self.checkout_loyalty = None
         self._customer_skipped = False
         self._checkout_loyalty_discount_amount = 0.0
+        self._checkout_use_points = False
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
 
         self._processing_sale = False
         self._shift_locked = False
@@ -4615,6 +4618,9 @@ class CashierPage(tk.Frame):
         self.checkout_loyalty = None
         self._customer_skipped = False
         self._checkout_loyalty_discount_amount = 0.0
+        self._checkout_use_points = False
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
         self.refresh_cart()
         self.refresh_picker()
         self.scan_entry.focus()
@@ -4667,6 +4673,9 @@ class CashierPage(tk.Frame):
         self.checkout_customer = None
         self.checkout_loyalty = None
         self._customer_skipped = False
+        self._checkout_use_points = False
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
         self.set_exchange_credit_balance(0.0)
         try:
             self._hide_right_panels()
@@ -4753,6 +4762,9 @@ class CashierPage(tk.Frame):
             saved_customer = order.get("customer")
             self.checkout_customer = dict(saved_customer) if isinstance(saved_customer, dict) else None
             self._customer_skipped = bool(order.get("customer_skipped", False))
+            self._checkout_use_points = False
+            self._checkout_points_redeemed = 0
+            self._checkout_points_discount_amount = 0.0
             if self.checkout_customer and self.checkout_customer.get("id"):
                 try:
                     self.checkout_loyalty = get_customer_loyalty_status(int(self.checkout_customer["id"]))
@@ -5008,6 +5020,7 @@ class CashierPage(tk.Frame):
                     loyalty = get_customer_loyalty_status(int(row_get(found, "id", 0) or 0))
                     benefit = (loyalty or {}).get("benefit") or {}
                 except Exception:
+                    loyalty = {}
                     benefit = {}
                 if benefit:
                     uses_limit = row_get(benefit, "uses_limit", None)
@@ -5016,7 +5029,13 @@ class CashierPage(tk.Frame):
                     expiry = str(row_get(benefit, "expires_at", "") or "no expiry")
                     status_var.set(f"Existing customer · {float(row_get(benefit, 'discount_pct', 0) or 0):g}% active · {uses_text} · until {expiry}")
                 else:
-                    status_var.set("Existing customer · no active loyalty discount.")
+                    point_state = (loyalty or {}).get("points") or {}
+                    program = (loyalty or {}).get("program") or {}
+                    balance = int(row_get(point_state, "balance", 0) or 0)
+                    if str(row_get(program, "program_type", "") or "").upper() == "POINTS":
+                        status_var.set(f"Existing customer · {balance} loyalty points.")
+                    else:
+                        status_var.set("Existing customer · no active loyalty discount.")
             else:
                 status_var.set("New customer. Enter their name, then save.")
             return found
@@ -5035,6 +5054,7 @@ class CashierPage(tk.Frame):
                 return
             self.checkout_customer = dict(customer or {})
             self.checkout_loyalty = loyalty or {}
+            self._checkout_use_points = False
             self._customer_skipped = False
             self._save_cashier_recovery()
             result["value"] = "saved"
@@ -5043,6 +5063,9 @@ class CashierPage(tk.Frame):
         def skip():
             self.checkout_customer = None
             self.checkout_loyalty = None
+            self._checkout_use_points = False
+            self._checkout_points_redeemed = 0
+            self._checkout_points_discount_amount = 0.0
             self._customer_skipped = True
             self._save_cashier_recovery()
             result["value"] = "skip"
@@ -5065,6 +5088,9 @@ class CashierPage(tk.Frame):
         self.checkout_loyalty = None
         self._customer_skipped = False
         self._checkout_loyalty_discount_amount = 0.0
+        self._checkout_use_points = False
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
         self._save_cashier_recovery()
         if getattr(self, "review_frame", None) is not None:
             self._show_review_panel()
@@ -5196,6 +5222,13 @@ class CashierPage(tk.Frame):
         customer = getattr(self, "checkout_customer", None) or {}
         loyalty = getattr(self, "checkout_loyalty", None) or {}
         benefit = loyalty.get("benefit") or {}
+        program = loyalty.get("program") or {}
+        points = loyalty.get("points") or {}
+
+        def toggle_points_reward():
+            self._checkout_use_points = not bool(getattr(self, "_checkout_use_points", False))
+            self._show_review_panel()
+
         if customer:
             customer_text.set(f"{row_get(customer, 'name', '') or 'Customer'} · {row_get(customer, 'phone_e164', '')}")
             if benefit:
@@ -5205,11 +5238,28 @@ class CashierPage(tk.Frame):
                 expiry = str(row_get(benefit, "expires_at", "") or "no expiry")
                 customer_status.set(f"Automatic {float(row_get(benefit, 'discount_pct', 0) or 0):g}% loyalty discount · {left} · {expiry}")
             else:
-                program = loyalty.get("program") or {}
-                if int(row_get(program, "enrollment_enabled", 0) or 0):
+                if (int(row_get(program, "enrollment_enabled", 0) or 0)
+                        and str(row_get(program, "program_type", "DISCOUNT") or "DISCOUNT").upper() == "POINTS"):
+                    balance = int(row_get(points, "balance", 0) or 0)
+                    threshold = int(row_get(program, "points_threshold", 100) or 100)
+                    reward_pct = float(row_get(program, "points_reward_value", 10) or 10)
+                    reward_uses = int(row_get(program, "points_reward_uses", 1) or 0)
+                    uses_text = "unlimited purchases" if reward_uses <= 0 else f"{reward_uses} purchase{'s' if reward_uses != 1 else ''}"
+                    if balance >= threshold:
+                        state = "selected" if getattr(self, "_checkout_use_points", False) else "available"
+                        customer_status.set(f"{balance} points · {reward_pct:g}% for {uses_text} {state}")
+                        GhostButton(
+                            customer_btns,
+                            "Remove Points" if getattr(self, "_checkout_use_points", False) else "Use Points",
+                            toggle_points_reward,
+                        ).pack(side="left", padx=(6, 0))
+                    else:
+                        customer_status.set(f"{balance} points · {max(0, threshold-balance)} more needed for {reward_pct:g}% off")
+                elif int(row_get(program, "enrollment_enabled", 0) or 0):
                     customer_status.set(f"No active reward · purchases of {money(row_get(program, 'spend_threshold', 0))}+ earn the next reward")
                 else:
-                    customer_status.set("No active reward · new loyalty activations are paused")
+                    balance = int(row_get(points, "balance", 0) or 0)
+                    customer_status.set(f"Rewards paused · saved points: {balance}" if balance else "No active reward · loyalty is paused")
         elif getattr(self, "_customer_skipped", False):
             customer_text.set("Customer skipped for this sale")
             customer_status.set("No customer history or loyalty reward will be linked.")
@@ -5354,6 +5404,8 @@ class CashierPage(tk.Frame):
             # Loyalty is applied after all item and manual/order offers. Its
             # exact amount is saved separately for receipts and analytics.
             self._checkout_loyalty_discount_amount = 0.0
+            self._checkout_points_redeemed = 0
+            self._checkout_points_discount_amount = 0.0
             active = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
             loyalty_pct = max(0.0, min(100.0, float(row_get(active, "discount_pct", 0) or 0.0)))
             loyalty_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
@@ -5369,6 +5421,30 @@ class CashierPage(tk.Frame):
                     else:
                         ln["line_total"] = round(loyalty_target * (source[i] / loyalty_base), 2)
                         running += ln["line_total"]
+
+            loyalty_state = getattr(self, "checkout_loyalty", None) or {}
+            point_program = loyalty_state.get("program") or {}
+            point_state = loyalty_state.get("points") or {}
+            if (not active and getattr(self, "_checkout_use_points", False)
+                    and int(row_get(point_program, "enrollment_enabled", 0) or 0)
+                    and str(row_get(point_program, "program_type", "") or "").upper() == "POINTS"):
+                required = int(row_get(point_program, "points_threshold", 0) or 0)
+                balance = int(row_get(point_state, "balance", 0) or 0)
+                reward_pct = max(0.0, min(100.0, float(row_get(point_program, "points_reward_value", 0) or 0.0)))
+                point_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
+                if required > 0 and balance >= required and reward_pct > 0 and point_base > 0:
+                    point_target = whole_money_round_up(point_base * (1.0 - reward_pct / 100.0))
+                    point_target = max(0.0, min(point_base, point_target))
+                    self._checkout_points_redeemed = required
+                    self._checkout_points_discount_amount = round(point_base - point_target, 2)
+                    running = 0.0
+                    source = [float(x.get("line_total") or 0.0) for x in sale_lines]
+                    for i, ln in enumerate(sale_lines):
+                        if i == len(sale_lines) - 1:
+                            ln["line_total"] = round(max(0.0, point_target - running), 2)
+                        else:
+                            ln["line_total"] = round(point_target * (source[i] / point_base), 2)
+                            running += ln["line_total"]
             return sale_lines
 
         def refresh_review():
@@ -5404,6 +5480,10 @@ class CashierPage(tk.Frame):
             if float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0) > 0.005:
                 self.review_total_var.set(
                     f"Loyalty saved {money(self._checkout_loyalty_discount_amount)} · Total: {money(total)}"
+                )
+            elif float(getattr(self, "_checkout_points_discount_amount", 0.0) or 0.0) > 0.005:
+                self.review_total_var.set(
+                    f"Points reward saved {money(self._checkout_points_discount_amount)} · Total: {money(total)}"
                 )
 
             try:
@@ -5634,6 +5714,14 @@ class CashierPage(tk.Frame):
             tk.Label(
                 self.cash_frame,
                 text=f"Loyalty discount ({float(row_get(active_loyalty, 'discount_pct', 0) or 0):g}%): -{money(loyalty_amount)}",
+                font=UI.FONT_MD, bg=UI.CARD, fg=UI.SUCCESS,
+            ).pack(anchor="w", pady=(0, 2))
+        points_amount = float(getattr(self, "_checkout_points_discount_amount", 0.0) or 0.0)
+        if points_amount > 0.005:
+            point_program = ((getattr(self, "checkout_loyalty", None) or {}).get("program") or {})
+            tk.Label(
+                self.cash_frame,
+                text=f"Points reward ({float(row_get(point_program, 'points_reward_value', 0) or 0):g}%): -{money(points_amount)}",
                 font=UI.FONT_MD, bg=UI.CARD, fg=UI.SUCCESS,
             ).pack(anchor="w", pady=(0, 2))
         if applied_credit > 0:
@@ -5955,6 +6043,8 @@ class CashierPage(tk.Frame):
                         loyalty_benefit_id=row_get(benefit, "id", None),
                         loyalty_discount_pct=float(row_get(benefit, "discount_pct", 0) or 0.0),
                         loyalty_discount_amount=float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0),
+                        loyalty_points_redeemed=int(getattr(self, "_checkout_points_redeemed", 0) or 0),
+                        loyalty_points_discount_amount=float(getattr(self, "_checkout_points_discount_amount", 0.0) or 0.0),
                     )
                     sale_saved = True
                 except KeyError as e:
@@ -6029,6 +6119,9 @@ class CashierPage(tk.Frame):
                 self.checkout_loyalty = None
                 self._customer_skipped = False
                 self._checkout_loyalty_discount_amount = 0.0
+                self._checkout_use_points = False
+                self._checkout_points_redeemed = 0
+                self._checkout_points_discount_amount = 0.0
                 remaining_credit = _register_credit_after_sale(
                     credit,
                     applied_credit,
@@ -6058,6 +6151,9 @@ class CashierPage(tk.Frame):
                     self.checkout_loyalty = None
                     self._customer_skipped = False
                     self._checkout_loyalty_discount_amount = 0.0
+                    self._checkout_use_points = False
+                    self._checkout_points_redeemed = 0
+                    self._checkout_points_discount_amount = 0.0
                     remaining_credit = _register_credit_after_sale(
                         credit,
                         applied_credit,
@@ -14591,7 +14687,8 @@ class CustomersPage(tk.Frame):
                 expiry = str(row_get(row, "benefit_expires_at", "") or "no expiry")
                 reward = f"{float(row_get(row, 'active_discount_pct', 0) or 0):g}% active · {expiry}"
             else:
-                reward = "No active reward"
+                point_balance = int(row_get(row, "points_balance", 0) or 0)
+                reward = f"{point_balance} points" if point_balance else "No active reward"
             self.tree.insert("", tk.END, iid=str(cid), values=(
                 row_get(row, "name", "") or "Unnamed",
                 row_get(row, "phone_e164", ""),
@@ -14639,6 +14736,7 @@ class CustomersPage(tk.Frame):
             ("Total spent", money(row_get(summary, "total_spent", 0) or 0)),
             ("Average", money(row_get(summary, "average_purchase", 0) or 0)),
             ("Loyalty savings", money(row_get(summary, "loyalty_savings", 0) or 0)),
+            ("Points", str(int(row_get(customer, "points_balance", 0) or 0))),
         ]
         for i, (label, value) in enumerate(stat_values):
             box = tk.Frame(stats, bg=UI.SURFACE, highlightthickness=1, highlightbackground=UI.BORDER)
@@ -14851,9 +14949,11 @@ class OffersPage(tk.Frame):
         win.configure(bg=UI.CONTENT_BG)
         win.transient(self.winfo_toplevel())
         win.grab_set()
-        card = Card(win, padx=18, pady=18)
+        scroll = VScrollableFrame(win, bg=UI.CONTENT_BG)
+        scroll.pack(fill="both", expand=True)
+        card = Card(scroll.inner, padx=18, pady=18)
         card.pack(fill="both", expand=True, padx=14, pady=14)
-        HeaderBar(card.inner, "Customer Loyalty", "A qualifying sale earns a reward for later visits. Active rewards never renew early.").pack(fill="x")
+        HeaderBar(card.inner, "Customer Loyalty", "Choose one reward system: automatic discount or points.").pack(fill="x")
 
         try:
             cfg = get_loyalty_program() or {}
@@ -14862,13 +14962,20 @@ class OffersPage(tk.Frame):
             win.destroy()
             return
 
-        program_status_var = tk.StringVar(
-            value="ACTIVE" if bool(int(row_get(cfg, "enrollment_enabled", 0) or 0)) else "PAUSED"
-        )
+        saved_mode = str(row_get(cfg, "program_type", "DISCOUNT") or "DISCOUNT").upper()
+        program_status_var = tk.StringVar(value=(
+            saved_mode if bool(int(row_get(cfg, "enrollment_enabled", 0) or 0)) and saved_mode in ("DISCOUNT", "POINTS")
+            else "PAUSED"
+        ))
         threshold_var = tk.StringVar(value=f"{float(row_get(cfg, 'spend_threshold', 100) or 100):g}")
         pct_var = tk.StringVar(value=f"{float(row_get(cfg, 'discount_pct', 10) or 10):g}")
         uses_var = tk.StringVar(value=str(int(row_get(cfg, "benefit_uses", 3) or 0)))
         days_var = tk.StringVar(value=str(int(row_get(cfg, "benefit_days", 30) or 0)))
+        points_spend_var = tk.StringVar(value=f"{float(row_get(cfg, 'points_spend_per_point', 1) or 1):g}")
+        points_threshold_var = tk.StringVar(value=str(int(row_get(cfg, "points_threshold", 100) or 100)))
+        points_discount_var = tk.StringVar(value=f"{float(row_get(cfg, 'points_reward_value', 10) or 10):g}")
+        points_uses_var = tk.StringVar(value=str(int(row_get(cfg, "points_reward_uses", 1) or 0)))
+        points_expiry_var = tk.StringVar(value=str(int(row_get(cfg, "points_expiry_days", 365) or 0)))
 
         # Keep the main actions at the top so Save is always visible on smaller
         # screens without maximizing the window.
@@ -14883,25 +14990,34 @@ class OffersPage(tk.Frame):
         status_box.pack(fill="x", pady=(0, 6), ipady=4)
         tk.Radiobutton(
             status_box,
-            text="ACTIVE - customers can earn new rewards",
-            variable=program_status_var, value="ACTIVE",
+            text="AUTOMATIC DISCOUNT - spend enough once, then receive a discount for later visits",
+            variable=program_status_var, value="DISCOUNT",
             bg=UI.SURFACE, fg=UI.TEXT, selectcolor=UI.SURFACE,
             activebackground=UI.SURFACE, font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w", padx=10, pady=(6, 2))
         tk.Radiobutton(
             status_box,
-            text="PAUSED - do not issue any new rewards",
+            text="POINTS - purchases earn points that unlock one percentage discount",
+            variable=program_status_var, value="POINTS",
+            bg=UI.SURFACE, fg=UI.TEXT, selectcolor=UI.SURFACE,
+            activebackground=UI.SURFACE, font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=2)
+        tk.Radiobutton(
+            status_box,
+            text="PAUSED - do not issue new rewards or points",
             variable=program_status_var, value="PAUSED",
             bg=UI.SURFACE, fg=UI.TEXT, selectcolor=UI.SURFACE,
             activebackground=UI.SURFACE, font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w", padx=10, pady=(2, 6))
         tk.Label(
             card.inner,
-            text="Important: PAUSED only stops new rewards. Customers who already have an active reward keep it until it expires or is used.",
+            text="Only one system runs at a time. Previously earned automatic discounts remain valid; those customers join points after their discount ends.",
             font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED,
             wraplength=570, justify="left",
         ).pack(anchor="w", pady=(0, 12))
 
+        tk.Label(card.inner, text="Automatic Discount settings", font=("Segoe UI", 11, "bold"),
+                 bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(4, 4))
         form = tk.Frame(card.inner, bg=UI.CARD)
         form.pack(fill="x")
         fields = [
@@ -14916,6 +15032,23 @@ class OffersPage(tk.Frame):
             entry.grid(row=row, column=1, sticky="w", padx=(14, 10), pady=7, ipady=4)
             tk.Label(form, text=hint, font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED).grid(row=row, column=2, sticky="w", pady=7)
 
+        tk.Label(card.inner, text="Points settings", font=("Segoe UI", 11, "bold"),
+                 bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(14, 4))
+        points_form = tk.Frame(card.inner, bg=UI.CARD)
+        points_form.pack(fill="x")
+        points_fields = [
+            ("Dollars spent for 1 point", points_spend_var, "Example: 1 means $1 = 1 point"),
+            ("Points required", points_threshold_var, "Example: 100 points"),
+            ("Reward discount (%)", points_discount_var, "Example: 10% off"),
+            ("Discounted purchases", points_uses_var, "1 = current order only; 0 = unlimited"),
+            ("Points expiry (days)", points_expiry_var, "0 = points never expire"),
+        ]
+        for row, (label, var, hint) in enumerate(points_fields):
+            tk.Label(points_form, text=label, font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).grid(row=row, column=0, sticky="w", pady=7)
+            entry = tk.Entry(points_form, textvariable=var, font=("Segoe UI", 13), width=14, bd=1, relief="solid")
+            entry.grid(row=row, column=1, sticky="w", padx=(14, 10), pady=7, ipady=4)
+            tk.Label(points_form, text=hint, font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED).grid(row=row, column=2, sticky="w", pady=7)
+
         try:
             active_count = len(list_customers("", True, 5000) or [])
         except Exception:
@@ -14927,20 +15060,30 @@ class OffersPage(tk.Frame):
         ).pack(anchor="w", pady=(16, 4))
         tk.Label(
             card.inner,
-            text="The qualifying purchase itself is not discounted. The reward starts on the customer's next purchase. Purchases made while it is active do not extend its date or uses.",
+            text="Discount mode: the qualifying purchase earns a later reward. Points mode: points earned today can only be used on a future order; using the reward deducts the required points and leaves any extra points.",
             font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED, wraplength=540, justify="left",
         ).pack(anchor="w", pady=(2, 10))
 
         def save():
             try:
                 saved = set_loyalty_program(
-                    program_status_var.get() == "ACTIVE", float(threshold_var.get()), float(pct_var.get()),
+                    program_status_var.get() != "PAUSED", float(threshold_var.get()), float(pct_var.get()),
                     int(uses_var.get()), int(days_var.get()),
+                    program_type=("POINTS" if program_status_var.get() == "POINTS" else "DISCOUNT"),
+                    points_per_dollar=1.0,
+                    points_threshold=int(points_threshold_var.get()),
+                    points_reward_value=float(points_discount_var.get()),
+                    points_min_purchase=0.0,
+                    points_max_redemption=0.0,
+                    points_expiry_days=int(points_expiry_var.get()),
+                    points_spend_per_point=float(points_spend_var.get()),
+                    points_reward_uses=int(points_uses_var.get()),
                 )
             except Exception as exc:
                 messagebox.showerror("Customer Loyalty", str(exc), parent=win)
                 return
-            state = "enabled" if int(row_get(saved, "enrollment_enabled", 0) or 0) else "paused for new rewards"
+            state = str(row_get(saved, "program_type", "DISCOUNT") or "DISCOUNT").title() \
+                if int(row_get(saved, "enrollment_enabled", 0) or 0) else "Paused"
             messagebox.showinfo("Customer Loyalty", f"Loyalty program saved and {state}.", parent=win)
             win.destroy()
 
