@@ -4250,7 +4250,24 @@ class CashierPage(tk.Frame):
             if not line.get("product_id"):
                 continue
             if bool(line.get("manual_override", False)):
-                continue
+                # A line can keep this flag after a cashier changes its price or
+                # discount and later resets both fields to their catalog values.
+                # Treat that fully reset state as automatic again so configured
+                # Seasonal Sales are not silently bypassed forever.
+                try:
+                    current_price = float(line.get("price") or 0.0)
+                    original_price = float(line.get("original_price") or current_price)
+                    current_discount = float(line.get("discount_pct") or 0.0)
+                except Exception:
+                    continue
+                if (
+                    abs(current_price - original_price) <= 0.001
+                    and abs(current_discount) <= 0.001
+                    and not bool(line.get("wheel_prize", False))
+                ):
+                    line["manual_override"] = False
+                else:
+                    continue
 
             bc = str(line.get("barcode") or "").strip()
             try:
