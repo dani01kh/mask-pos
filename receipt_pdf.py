@@ -31,6 +31,15 @@ def _row_get(obj, key, default=None):
     return default
 
 
+def _masked_phone(value) -> str:
+    phone = str(value or "").strip()
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) < 6:
+        return phone
+    prefix = "+" if phone.startswith("+") else ""
+    return f"{prefix}{digits[:3]} *** {digits[-3:]}"
+
+
 def _barcode_value_for_sale(sale) -> str:
     created_at = str(_row_get(sale, "created_at", "") or "")
     sale_date = ""
@@ -110,9 +119,9 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     line_h = 5.0 * mm
 
     # Estimate needed height
-    header_lines = 8
+    header_lines = 8 + (1 if str(_row_get(sale, "customer_phone", "") or "").strip() else 0)
     item_lines = max(0, len(items)) * 2
-    footer_lines = 8
+    footer_lines = 8 + (2 if str(_row_get(sale, "loyalty_reward_message", "") or "").strip() else 0)
     barcode_block = 32 * mm
     min_h = 140 * mm
     est_h = (header_lines + item_lines + footer_lines) * line_h + barcode_block + 20 * mm
@@ -162,6 +171,10 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     draw_center(f"Receipt #: {receipt_code}", size=11)
     draw_center(f"Date: {created_at}", size=10)
     draw_center(f"Payment: {payment}", size=10)
+    customer_phone = str(_row_get(sale, "customer_phone", "") or "").strip()
+    customer_name = str(_row_get(sale, "customer_name", "") or "").strip()
+    if customer_phone:
+        draw_center(f"Customer: {customer_name or 'Customer'} · {_masked_phone(customer_phone)}", size=9)
     draw_left("-" * 42, size=10)
 
     subtotal = 0.0
@@ -225,8 +238,13 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
 
     # Totals: show discount line ONLY when a discount is applied
     draw_right(f"SUBTOTAL: ${pre_subtotal:.2f}", size=11)
-    if discount_amt > 0.009:
-        draw_right(f"DISCOUNT: -${discount_amt:.2f}", size=11)
+    loyalty_discount = max(0.0, float(_row_get(sale, "loyalty_discount_amount", 0.0) or 0.0))
+    other_discount = max(0.0, round(discount_amt - loyalty_discount, 2))
+    if other_discount > 0.009:
+        draw_right(f"DISCOUNT: -${other_discount:.2f}", size=11)
+    if loyalty_discount > 0.009:
+        loyalty_pct = float(_row_get(sale, "loyalty_discount_pct", 0.0) or 0.0)
+        draw_right(f"LOYALTY ({loyalty_pct:g}%): -${loyalty_discount:.2f}", size=11)
     if credit_amt > 0.009:
         draw_right(f"EXCHANGE CREDIT: -${credit_amt:.2f}", size=11)
     draw_right(f"TOTAL: ${total_due:.2f}", bold=True, size=13)
@@ -238,6 +256,10 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     if wheel_prize:
         draw_left("")
         draw_center(f"Wheel prize: {wheel_prize}", bold=True, size=10)
+    reward_message = str(_row_get(sale, "loyalty_reward_message", "") or "").strip()
+    if reward_message:
+        draw_left("")
+        draw_center(reward_message, bold=True, size=9)
 
     draw_left("")
     policy_lines = return_policy_receipt_lines(sale)

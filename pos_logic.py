@@ -63,6 +63,54 @@ def _ensure_column(cur, table, col, col_def_sql):
         cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def_sql}")
 
 
+def _ensure_customer_loyalty_schema(cur):
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS customers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT '',
+            phone_e164 TEXT NOT NULL UNIQUE,
+            phone_display TEXT NOT NULL DEFAULT '',
+            country_code TEXT NOT NULL DEFAULT '+961',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS loyalty_program (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enrollment_enabled INTEGER NOT NULL DEFAULT 0,
+            spend_threshold REAL NOT NULL DEFAULT 100,
+            discount_pct REAL NOT NULL DEFAULT 10,
+            benefit_uses INTEGER NOT NULL DEFAULT 3,
+            benefit_days INTEGER NOT NULL DEFAULT 30,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        INSERT OR IGNORE INTO loyalty_program
+            (id, enrollment_enabled, spend_threshold, discount_pct, benefit_uses, benefit_days, updated_at)
+        VALUES (1, 0, 100, 10, 3, 30, ?)
+    """, (_now_iso(),))
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS customer_loyalty_benefits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER NOT NULL,
+            activated_at TEXT NOT NULL,
+            expires_at TEXT,
+            uses_limit INTEGER,
+            uses_used INTEGER NOT NULL DEFAULT 0,
+            discount_pct REAL NOT NULL,
+            spend_threshold REAL NOT NULL,
+            source_sale_id INTEGER UNIQUE,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            FOREIGN KEY(customer_id) REFERENCES customers(id),
+            FOREIGN KEY(source_sale_id) REFERENCES sales(id)
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_customers_name ON customers(name)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_loyalty_customer ON customer_loyalty_benefits(customer_id, activated_at DESC)")
+
+
 def _backfill_cash_shift_daily_numbers(cur):
     """Fill daily display numbers: Shift 1, Shift 2, ... for each opened date."""
     try:
@@ -240,6 +288,54 @@ def init_db():
         )
         """)
 
+        # Customer identity and loyalty are kept separate from receipts so one
+        # customer can be linked to every purchase without rewriting history.
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS customers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT '',
+            phone_e164 TEXT NOT NULL UNIQUE,
+            phone_display TEXT NOT NULL DEFAULT '',
+            country_code TEXT NOT NULL DEFAULT '+961',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """)
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS loyalty_program (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enrollment_enabled INTEGER NOT NULL DEFAULT 0,
+            spend_threshold REAL NOT NULL DEFAULT 100,
+            discount_pct REAL NOT NULL DEFAULT 10,
+            benefit_uses INTEGER NOT NULL DEFAULT 3,
+            benefit_days INTEGER NOT NULL DEFAULT 30,
+            updated_at TEXT NOT NULL
+        )
+        """)
+        cur.execute("""
+        INSERT OR IGNORE INTO loyalty_program
+            (id, enrollment_enabled, spend_threshold, discount_pct, benefit_uses, benefit_days, updated_at)
+        VALUES (1, 0, 100, 10, 3, 30, ?)
+        """, (_now_iso(),))
+        cur.execute("""
+        CREATE TABLE IF NOT EXISTS customer_loyalty_benefits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER NOT NULL,
+            activated_at TEXT NOT NULL,
+            expires_at TEXT,
+            uses_limit INTEGER,
+            uses_used INTEGER NOT NULL DEFAULT 0,
+            discount_pct REAL NOT NULL,
+            spend_threshold REAL NOT NULL,
+            source_sale_id INTEGER UNIQUE,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            FOREIGN KEY(customer_id) REFERENCES customers(id),
+            FOREIGN KEY(source_sale_id) REFERENCES sales(id)
+        )
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_customers_name ON customers(name)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_loyalty_customer ON customer_loyalty_benefits(customer_id, activated_at DESC)")
+
         cur.execute("""
         CREATE TABLE IF NOT EXISTS cash_movements (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -304,6 +400,13 @@ def init_db():
         _ensure_column(cur, "sales", "store_credit_used", "REAL NOT NULL DEFAULT 0")
         _ensure_column(cur, "sales", "is_exchange", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(cur, "sales", "exchange_origin_sale_id", "INTEGER")
+        _ensure_column(cur, "sales", "customer_id", "INTEGER")
+        _ensure_column(cur, "sales", "customer_phone", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(cur, "sales", "loyalty_benefit_id", "INTEGER")
+        _ensure_column(cur, "sales", "loyalty_discount_pct", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sales", "loyalty_discount_amount", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sales", "loyalty_earned_benefit_id", "INTEGER")
+        _ensure_column(cur, "sales", "loyalty_reward_message", "TEXT NOT NULL DEFAULT ''")
 
         # Sale-item accounting columns for correct prorated returns
         _ensure_column(cur, "sale_items", "gross_line_total", "REAL NOT NULL DEFAULT 0")
@@ -1330,6 +1433,15 @@ def init_db():
         _ensure_column(cur, "sales", "store_credit_used", "REAL NOT NULL DEFAULT 0")
         _ensure_column(cur, "sales", "is_exchange", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(cur, "sales", "exchange_origin_sale_id", "INTEGER")
+
+        _ensure_customer_loyalty_schema(cur)
+        _ensure_column(cur, "sales", "customer_id", "INTEGER")
+        _ensure_column(cur, "sales", "customer_phone", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(cur, "sales", "loyalty_benefit_id", "INTEGER")
+        _ensure_column(cur, "sales", "loyalty_discount_pct", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sales", "loyalty_discount_amount", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(cur, "sales", "loyalty_earned_benefit_id", "INTEGER")
+        _ensure_column(cur, "sales", "loyalty_reward_message", "TEXT NOT NULL DEFAULT ''")
 
         # Net line amounts are required for accurate discounted returns.
         _ensure_column(cur, "sale_items", "gross_line_total", "REAL NOT NULL DEFAULT 0")
@@ -2740,6 +2852,8 @@ def search_sales(query="", include_voided=True, limit=200):
                  OR COALESCE(s.receipt_code, '') LIKE ?
                  OR COALESCE(s.receipt_date, '') LIKE ?
                  OR COALESCE(s.payment_method, '') LIKE ?
+                 OR COALESCE(s.customer_name, '') LIKE ?
+                 OR COALESCE(s.customer_phone, '') LIKE ?
                  OR COALESCE(e.name, '') LIKE ?
                  OR EXISTS (
                      SELECT 1 FROM sale_items sx
@@ -2751,7 +2865,7 @@ def search_sales(query="", include_voided=True, limit=200):
                  )
               )
             """
-            params.extend([like] * 7)
+            params.extend([like] * 9)
         void_filter = "" if include_voided else "AND COALESCE(s.is_voided, 0) = 0"
         params.append(max(1, min(int(limit or 200), 1000)))
         rows = cur.execute(
@@ -3063,6 +3177,32 @@ def _returned_qty_map_for_sale(conn, sale_id: int) -> dict:
     return out
 
 
+def _reconcile_earned_loyalty_after_returns_cur(cur, sale_id):
+    sale = cur.execute("SELECT * FROM sales WHERE id=?", (int(sale_id),)).fetchone()
+    if not sale or int(sale["is_voided"] or 0):
+        return
+    earned_id = sale["loyalty_earned_benefit_id"] if "loyalty_earned_benefit_id" in sale.keys() else None
+    if not earned_id:
+        return
+    benefit = cur.execute("SELECT * FROM customer_loyalty_benefits WHERE id=?", (int(earned_id),)).fetchone()
+    if not benefit:
+        return
+    returned_total = cur.execute(
+        "SELECT COALESCE(SUM(total_return_amount),0) FROM returns WHERE original_sale_id=? AND COALESCE(is_voided,0)=0",
+        (int(sale_id),),
+    ).fetchone()[0]
+    qualifying = float(sale["subtotal"] or sale["total_amount"] or 0.0) - float(returned_total or 0.0)
+    if qualifying + 0.005 < float(benefit["spend_threshold"] or 0.0):
+        status = "REVOKED"
+    elif benefit["expires_at"] and str(benefit["expires_at"]) < _now_iso():
+        status = "EXPIRED"
+    elif benefit["uses_limit"] is not None and int(benefit["uses_used"] or 0) >= int(benefit["uses_limit"]):
+        status = "USED"
+    else:
+        status = "ACTIVE"
+    cur.execute("UPDATE customer_loyalty_benefits SET status=? WHERE id=?", (status, int(earned_id)))
+
+
 def get_sale_detail_with_returns(sale_id: int):
     """Like get_sale_detail but adds returned_qty and remaining_qty on each sale item."""
     conn = None
@@ -3115,7 +3255,7 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
         cur = conn.cursor()
 
         original_sale = cur.execute(
-            "SELECT id, created_at, notes FROM sales WHERE id = ? LIMIT 1",
+            "SELECT * FROM sales WHERE id = ? LIMIT 1",
             (int(original_sale_id),),
         ).fetchone()
         if not original_sale:
@@ -3259,6 +3399,10 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
                         movement_type="RETURN", reason="Customer return",
                         reference_type="return", reference_id=str(return_id),
                     )
+
+        # If returns reduce the original qualifying purchase below its saved
+        # threshold, stop any remaining reward earned by that receipt.
+        _reconcile_earned_loyalty_after_returns_cur(cur, original_sale_id)
 
         conn.commit()
         return return_id, float(total_return)
@@ -3888,6 +4032,7 @@ def void_return(return_id: int, notes: str = ""):
             )
         except Exception:
             pass
+        _reconcile_earned_loyalty_after_returns_cur(cur, int(ret["original_sale_id"]))
         conn.commit()
         return {
             "ok": True,
@@ -3997,6 +4142,7 @@ def reset_returns_for_sale(original_sale_id: int, notes: str = ""):
             )
         except Exception:
             pass
+        _reconcile_earned_loyalty_after_returns_cur(cur, int(original_sale_id))
         conn.commit()
         return {
             "ok": True,
@@ -4014,6 +4160,28 @@ def reset_returns_for_sale(original_sale_id: int, notes: str = ""):
             conn.close()
 
 # ---------------- AUDITABLE SALE VOID / LEGACY DELETE ----------------
+
+def _reverse_loyalty_for_sale_cur(cur, sale, deleting=False):
+    keys = set(sale.keys()) if hasattr(sale, "keys") else set()
+    used_id = sale["loyalty_benefit_id"] if "loyalty_benefit_id" in keys else None
+    earned_id = sale["loyalty_earned_benefit_id"] if "loyalty_earned_benefit_id" in keys else None
+    if used_id:
+        benefit = cur.execute("SELECT * FROM customer_loyalty_benefits WHERE id=?", (int(used_id),)).fetchone()
+        if benefit and str(benefit["status"] or "") != "REVOKED":
+            new_uses = max(0, int(benefit["uses_used"] or 0) - 1)
+            expired = bool(benefit["expires_at"] and str(benefit["expires_at"]) < _now_iso())
+            cur.execute(
+                "UPDATE customer_loyalty_benefits SET uses_used=?, status=? WHERE id=?",
+                (new_uses, "EXPIRED" if expired else "ACTIVE", int(used_id)),
+            )
+    if earned_id:
+        if deleting:
+            cur.execute(
+                "UPDATE customer_loyalty_benefits SET status='REVOKED', source_sale_id=NULL WHERE id=?",
+                (int(earned_id),),
+            )
+        else:
+            cur.execute("UPDATE customer_loyalty_benefits SET status='REVOKED' WHERE id=?", (int(earned_id),))
 
 def void_sale(sale_id, reason="", voided_by="", restore_stock=True):
     """Void a sale in place and restore its outstanding stock exactly once."""
@@ -4043,6 +4211,8 @@ def void_sale(sale_id, reason="", voided_by="", restore_stock=True):
         ).fetchone()[0]
         if int(redemptions or 0) > 0:
             raise ValueError("This sale used a store-credit bon and cannot be voided automatically.")
+
+        _reverse_loyalty_for_sale_cur(cur, sale, deleting=False)
 
         items = cur.execute(
             "SELECT id, product_id, qty FROM sale_items WHERE sale_id = ?",
@@ -4357,9 +4527,12 @@ def delete_sale(sale_id, restore_stock=True):
         cur = conn.cursor()
 
         # Make sure sale exists
-        cur.execute("SELECT id FROM sales WHERE id = ?", (int(sale_id),))
-        if not cur.fetchone():
+        cur.execute("SELECT * FROM sales WHERE id = ?", (int(sale_id),))
+        sale = cur.fetchone()
+        if not sale:
             return False
+
+        _reverse_loyalty_for_sale_cur(cur, sale, deleting=True)
 
         # Fetch items and active returned quantities first. Deleting a sale should
         # restore only stock that is still outstanding; active returns already
@@ -4460,9 +4633,235 @@ def delete_sale(sale_id, restore_stock=True):
             conn.close()
 
 
+# ---------------- CUSTOMERS + LOYALTY ----------------
+
+def normalize_customer_phone(phone, default_country_code="+961"):
+    """Return one E.164-style identity; Lebanese local numbers default to +961."""
+    raw = str(phone or "").strip()
+    if not raw:
+        raise ValueError("Enter a customer phone number.")
+    compact = re.sub(r"[^0-9+]", "", raw)
+    if compact.startswith("00"):
+        compact = "+" + compact[2:]
+    if compact.startswith("+"):
+        digits = re.sub(r"\D", "", compact[1:])
+        normalized = "+" + digits
+    else:
+        digits = re.sub(r"\D", "", compact)
+        country = "+" + re.sub(r"\D", "", str(default_country_code or "+961"))
+        country_digits = country[1:]
+        if digits.startswith(country_digits):
+            normalized = "+" + digits
+        else:
+            normalized = country + digits.lstrip("0")
+    digit_count = len(re.sub(r"\D", "", normalized))
+    if digit_count < 7 or digit_count > 15:
+        raise ValueError("Enter a valid phone number, including +country code for non-Lebanese numbers.")
+    return normalized
+
+
+def _refresh_loyalty_statuses(cur, customer_id=None):
+    now = _now_iso()
+    params = [now]
+    customer_sql = ""
+    if customer_id not in (None, ""):
+        customer_sql = " AND customer_id = ?"
+        params.append(int(customer_id))
+    cur.execute(
+        """
+        UPDATE customer_loyalty_benefits
+        SET status = CASE
+            WHEN expires_at IS NOT NULL AND datetime(expires_at) < datetime(?) THEN 'EXPIRED'
+            WHEN uses_limit IS NOT NULL AND uses_used >= uses_limit THEN 'USED'
+            ELSE status END
+        WHERE status = 'ACTIVE'
+        """ + customer_sql,
+        params,
+    )
+
+
+def _active_loyalty_benefit(cur, customer_id):
+    _refresh_loyalty_statuses(cur, customer_id)
+    return cur.execute(
+        """
+        SELECT * FROM customer_loyalty_benefits
+        WHERE customer_id = ? AND status = 'ACTIVE'
+          AND (expires_at IS NULL OR datetime(expires_at) >= datetime(?))
+          AND (uses_limit IS NULL OR uses_used < uses_limit)
+        ORDER BY id DESC LIMIT 1
+        """,
+        (int(customer_id), _now_iso()),
+    ).fetchone()
+
+
+def get_loyalty_program():
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM loyalty_program WHERE id = 1").fetchone()
+        return dict(row) if row else {}
+
+
+def set_loyalty_program(enrollment_enabled, spend_threshold, discount_pct, benefit_uses=0, benefit_days=0):
+    threshold = round(float(spend_threshold or 0), 2)
+    pct = round(float(discount_pct or 0), 2)
+    uses = int(benefit_uses or 0)
+    days = int(benefit_days or 0)
+    if threshold <= 0:
+        raise ValueError("Qualifying purchase must be greater than $0.")
+    if pct <= 0 or pct > 100:
+        raise ValueError("Discount must be greater than 0 and no more than 100%.")
+    if uses < 0 or days < 0:
+        raise ValueError("Uses and days cannot be negative. Use 0 for unlimited.")
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO loyalty_program
+                (id, enrollment_enabled, spend_threshold, discount_pct, benefit_uses, benefit_days, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                enrollment_enabled=excluded.enrollment_enabled,
+                spend_threshold=excluded.spend_threshold,
+                discount_pct=excluded.discount_pct,
+                benefit_uses=excluded.benefit_uses,
+                benefit_days=excluded.benefit_days,
+                updated_at=excluded.updated_at
+            """,
+            (int(bool(enrollment_enabled)), threshold, pct, uses, days, _now_iso()),
+        )
+    return get_loyalty_program()
+
+
+def get_customer_by_phone(phone):
+    normalized = normalize_customer_phone(phone)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM customers WHERE phone_e164 = ?", (normalized,)).fetchone()
+        return dict(row) if row else None
+
+
+def get_customer(customer_id):
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM customers WHERE id = ?", (int(customer_id),)).fetchone()
+        return dict(row) if row else None
+
+
+def upsert_customer(phone, name=""):
+    normalized = normalize_customer_phone(phone)
+    clean_name = " ".join(str(name or "").strip().split())[:120]
+    now = _now_iso()
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM customers WHERE phone_e164 = ?", (normalized,)).fetchone()
+        if row:
+            if clean_name:
+                conn.execute("UPDATE customers SET name = ?, updated_at = ? WHERE id = ?", (clean_name, now, int(row["id"])))
+            else:
+                conn.execute("UPDATE customers SET updated_at = ? WHERE id = ?", (now, int(row["id"])))
+            customer_id = int(row["id"])
+        else:
+            country = "+961" if normalized.startswith("+961") else ""
+            cur = conn.execute(
+                """INSERT INTO customers(name, phone_e164, phone_display, country_code, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (clean_name, normalized, normalized, country, now, now),
+            )
+            customer_id = int(cur.lastrowid)
+    return get_customer(customer_id)
+
+
+def get_customer_loyalty_status(customer_id):
+    with get_conn() as conn:
+        cur = conn.cursor()
+        benefit = _active_loyalty_benefit(cur, int(customer_id))
+        conn.commit()
+        program = cur.execute("SELECT * FROM loyalty_program WHERE id = 1").fetchone()
+        return {
+            "program": dict(program) if program else {},
+            "benefit": dict(benefit) if benefit else None,
+        }
+
+
+def list_customers(query="", active_only=False, limit=500):
+    q = str(query or "").strip()
+    like = f"%{q}%"
+    with get_conn() as conn:
+        cur = conn.cursor()
+        _refresh_loyalty_statuses(cur)
+        rows = cur.execute(
+            """
+            SELECT c.*,
+                   COUNT(DISTINCT CASE WHEN COALESCE(s.is_voided,0)=0 THEN s.id END) AS purchase_count,
+                   COALESCE(SUM(CASE WHEN COALESCE(s.is_voided,0)=0
+                       THEN MAX(0, s.total_amount-COALESCE(rr.returned_amount,0)) ELSE 0 END),0) AS total_spent,
+                   COALESCE(SUM(CASE WHEN COALESCE(s.is_voided,0)=0 THEN COALESCE(rr.returned_amount,0) ELSE 0 END),0) AS total_returned,
+                   MAX(CASE WHEN COALESCE(s.is_voided,0)=0 THEN s.created_at END) AS last_purchase_at,
+                   MAX(CASE WHEN b.status='ACTIVE' THEN b.id END) AS active_benefit_id,
+                   MAX(CASE WHEN b.status='ACTIVE' THEN b.discount_pct END) AS active_discount_pct,
+                   MAX(CASE WHEN b.status='ACTIVE' THEN b.expires_at END) AS benefit_expires_at
+            FROM customers c
+            LEFT JOIN sales s ON s.customer_id=c.id
+            LEFT JOIN (
+                SELECT original_sale_id, SUM(total_return_amount) AS returned_amount
+                FROM returns WHERE COALESCE(is_voided,0)=0 GROUP BY original_sale_id
+            ) rr ON rr.original_sale_id=s.id
+            LEFT JOIN customer_loyalty_benefits b ON b.customer_id=c.id AND b.status='ACTIVE'
+            WHERE (?='' OR c.name LIKE ? OR c.phone_e164 LIKE ?)
+            GROUP BY c.id
+            HAVING (?=0 OR active_benefit_id IS NOT NULL)
+            ORDER BY COALESCE(last_purchase_at,c.created_at) DESC
+            LIMIT ?
+            """,
+            (q, like, like, int(bool(active_only)), max(1, min(int(limit or 500), 5000))),
+        ).fetchall()
+        conn.commit()
+        return [dict(r) for r in rows]
+
+
+def get_customer_analytics(customer_id, sale_limit=500):
+    customer_id = int(customer_id)
+    with get_conn() as conn:
+        cur = conn.cursor()
+        _refresh_loyalty_statuses(cur, customer_id)
+        customer = cur.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone()
+        if not customer:
+            raise ValueError("Customer not found.")
+        summary = cur.execute(
+            """
+            SELECT COUNT(*) AS purchase_count,
+                   COALESCE(SUM(s.total_amount),0) AS gross_spent,
+                   COALESCE(SUM(COALESCE(rr.returned_amount,0)),0) AS total_returned,
+                   COALESCE(SUM(MAX(0,s.total_amount-COALESCE(rr.returned_amount,0))),0) AS total_spent,
+                   COALESCE(AVG(MAX(0,s.total_amount-COALESCE(rr.returned_amount,0))),0) AS average_purchase,
+                   COALESCE(SUM(s.loyalty_discount_amount),0) AS loyalty_savings,
+                   MIN(s.created_at) AS first_purchase_at, MAX(s.created_at) AS last_purchase_at
+            FROM sales s
+            LEFT JOIN (
+                SELECT original_sale_id, SUM(total_return_amount) AS returned_amount
+                FROM returns WHERE COALESCE(is_voided,0)=0 GROUP BY original_sale_id
+            ) rr ON rr.original_sale_id=s.id
+            WHERE s.customer_id=? AND COALESCE(s.is_voided,0)=0
+            """, (customer_id,)).fetchone()
+        sales = cur.execute(
+            """SELECT id, created_at, receipt_code, total_amount, payment_method,
+                      loyalty_discount_pct, loyalty_discount_amount, is_voided
+               FROM sales WHERE customer_id=? ORDER BY id DESC LIMIT ?""",
+            (customer_id, max(1, min(int(sale_limit or 500), 5000))),
+        ).fetchall()
+        benefits = cur.execute(
+            """SELECT * FROM customer_loyalty_benefits WHERE customer_id=? ORDER BY id DESC""",
+            (customer_id,),
+        ).fetchall()
+        conn.commit()
+        return {
+            "customer": dict(customer),
+            "summary": dict(summary),
+            "sales": [dict(r) for r in sales],
+            "benefits": [dict(r) for r in benefits],
+        }
+
+
 # ---------------- SALES (FIXED FOR NOT NULL LEGACY COLUMNS) ----------------
 
-def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes=""):
+def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes="",
+                customer_id=None, customer_phone="", loyalty_benefit_id=None,
+                loyalty_discount_pct=0.0, loyalty_discount_amount=0.0):
     if not cart_lines:
         raise ValueError("Cannot create sale with empty cart")
 
@@ -4472,6 +4871,53 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
         cur = conn.cursor()
 
         created_at = _now_iso()
+
+        # Resolve the customer inside the sale transaction. This keeps the
+        # receipt link, benefit use, and any newly-earned benefit atomic.
+        customer_row = None
+        normalized_phone = ""
+        if customer_id not in (None, ""):
+            customer_row = cur.execute("SELECT * FROM customers WHERE id = ?", (int(customer_id),)).fetchone()
+            if not customer_row:
+                raise ValueError("Customer not found.")
+        elif str(customer_phone or "").strip():
+            normalized_phone = normalize_customer_phone(customer_phone)
+            customer_row = cur.execute("SELECT * FROM customers WHERE phone_e164 = ?", (normalized_phone,)).fetchone()
+            if not customer_row:
+                clean_name = " ".join(str(customer_name or "").strip().split())[:120]
+                new_cur = cur.execute(
+                    """INSERT INTO customers(name, phone_e164, phone_display, country_code, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (clean_name, normalized_phone, normalized_phone,
+                     "+961" if normalized_phone.startswith("+961") else "",
+                     created_at, created_at),
+                )
+                customer_row = cur.execute("SELECT * FROM customers WHERE id = ?", (int(new_cur.lastrowid),)).fetchone()
+        if customer_row:
+            customer_id = int(customer_row["id"])
+            normalized_phone = str(customer_row["phone_e164"] or "")
+            if not str(customer_name or "").strip():
+                customer_name = str(customer_row["name"] or "")
+            elif str(customer_name or "").strip() != str(customer_row["name"] or ""):
+                clean_name = " ".join(str(customer_name or "").strip().split())[:120]
+                cur.execute("UPDATE customers SET name=?, updated_at=? WHERE id=?", (clean_name, created_at, customer_id))
+                customer_name = clean_name
+
+        active_benefit_before = _active_loyalty_benefit(cur, customer_id) if customer_row else None
+        applied_benefit = None
+        try:
+            loyalty_discount_pct = max(0.0, min(100.0, float(loyalty_discount_pct or 0.0)))
+            loyalty_discount_amount = max(0.0, round(float(loyalty_discount_amount or 0.0), 2))
+        except Exception:
+            loyalty_discount_pct = 0.0
+            loyalty_discount_amount = 0.0
+        if loyalty_benefit_id not in (None, ""):
+            if not active_benefit_before or int(active_benefit_before["id"]) != int(loyalty_benefit_id):
+                raise ValueError("This customer's loyalty reward is no longer available. Return to review and try again.")
+            applied_benefit = active_benefit_before
+            expected_pct = float(applied_benefit["discount_pct"] or 0.0)
+            if abs(expected_pct - loyalty_discount_pct) > 0.01:
+                raise ValueError("The loyalty discount changed. Return to review and try again.")
 
         def _line_total(l):
             if l.get("line_total") is not None:
@@ -4664,6 +5110,8 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             "created_at": created_at,
             "payment_method": pm,
             "customer_name": str(customer_name or ""),
+            "customer_id": int(customer_id) if customer_row else None,
+            "customer_phone": normalized_phone,
             "shift_id": shift_id,
 
             "notes": str(notes or ""),
@@ -4693,6 +5141,9 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             "receipt_date": receipt_date,
             "receipt_seq": receipt_seq,
             "receipt_code": receipt_code,
+            "loyalty_benefit_id": int(applied_benefit["id"]) if applied_benefit else None,
+            "loyalty_discount_pct": float(loyalty_discount_pct if applied_benefit else 0.0),
+            "loyalty_discount_amount": float(loyalty_discount_amount if applied_benefit else 0.0),
         }
 
         insert_cols = [c for c in values_map.keys() if c in sales_cols]
@@ -4717,6 +5168,51 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
 
         cur.execute(f"INSERT INTO sales ({cols_sql}) VALUES ({placeholders})", params)
         sale_id = int(cur.lastrowid)
+
+        if applied_benefit:
+            new_uses = int(applied_benefit["uses_used"] or 0) + 1
+            uses_limit = applied_benefit["uses_limit"]
+            new_status = "USED" if uses_limit is not None and new_uses >= int(uses_limit) else "ACTIVE"
+            cur.execute(
+                "UPDATE customer_loyalty_benefits SET uses_used=?, status=? WHERE id=?",
+                (new_uses, new_status, int(applied_benefit["id"])),
+            )
+
+        # A purchase made while a benefit was active never renews it—even if
+        # this purchase consumes its final use. A new benefit can only be earned
+        # when no benefit was active at the start of checkout.
+        if customer_row and active_benefit_before is None:
+            program = cur.execute("SELECT * FROM loyalty_program WHERE id=1").fetchone()
+            qualifying_amount = round(float(subtotal) + float(loyalty_discount_amount or 0.0), 2)
+            if (program and int(program["enrollment_enabled"] or 0) == 1
+                    and qualifying_amount + 0.005 >= float(program["spend_threshold"] or 0.0)):
+                days = int(program["benefit_days"] or 0)
+                uses = int(program["benefit_uses"] or 0)
+                expires_at = None
+                if days > 0:
+                    expires_at = (datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S") + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+                benefit_cur = cur.execute(
+                    """
+                    INSERT INTO customer_loyalty_benefits
+                        (customer_id, activated_at, expires_at, uses_limit, uses_used,
+                         discount_pct, spend_threshold, source_sale_id, status)
+                    VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'ACTIVE')
+                    """,
+                    (int(customer_id), created_at, expires_at, (uses if uses > 0 else None),
+                     float(program["discount_pct"] or 0.0), float(program["spend_threshold"] or 0.0), sale_id),
+                )
+                if "loyalty_earned_benefit_id" in sales_cols:
+                    uses_text = "unlimited purchases" if uses <= 0 else f"next {uses} purchase{'s' if uses != 1 else ''}"
+                    days_text = "with no expiry" if days <= 0 else f"for {days} days"
+                    reward_message = f"Earned {float(program['discount_pct'] or 0):g}% off {uses_text} {days_text}"
+                    if "loyalty_reward_message" in sales_cols:
+                        cur.execute(
+                            "UPDATE sales SET loyalty_earned_benefit_id=?, loyalty_reward_message=? WHERE id=?",
+                            (int(benefit_cur.lastrowid), reward_message, sale_id),
+                        )
+                    else:
+                        cur.execute("UPDATE sales SET loyalty_earned_benefit_id=? WHERE id=?",
+                                    (int(benefit_cur.lastrowid), sale_id))
 
         if bon_codes and bon_credit > 0.005:
             _redeem_bons_in_tx(cur, bon_codes, sale_id, bon_credit, created_at, shift_id)

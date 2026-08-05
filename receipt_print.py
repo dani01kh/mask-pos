@@ -4,6 +4,14 @@ from backend import get_store_subtitle
 from return_policy import return_policy_receipt_lines
 
 
+def _masked_phone(value) -> str:
+    phone = str(value or "").strip()
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) < 6:
+        return phone
+    return f"{'+' if phone.startswith('+') else ''}{digits[:3]} *** {digits[-3:]}"
+
+
 def _split_legacy(name: str) -> tuple[str, str]:
     s = str(name or "")
     if "\\n" in s:
@@ -97,6 +105,9 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     shift_id = sale.get("shift_id", "")
     if shift_id:
         lines.append(f"Shift:{shift_id}")
+    if str(sale.get("customer_phone", "") or "").strip():
+        lines.append(f"Customer: {sale.get('customer_name') or 'Customer'}")
+        lines.append(f"Phone: {_masked_phone(sale.get('customer_phone'))}")
     lines.append("-" * 32)
 
     # Items
@@ -142,9 +153,17 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     except Exception:
         credit_amt = 0.0
 
-    if discount_amt > 0.009:
+    try:
+        loyalty_discount = max(0.0, float(sale.get("loyalty_discount_amount", 0.0) or 0.0))
+    except Exception:
+        loyalty_discount = 0.0
+    other_discount = max(0.0, round(discount_amt - loyalty_discount, 2))
+    if other_discount > 0.009 or loyalty_discount > 0.009:
         lines.append(f"SUBTOTAL: ${pre_subtotal:.2f}")
-        lines.append(f"DISCOUNT: -${discount_amt:.2f}")
+    if other_discount > 0.009:
+        lines.append(f"DISCOUNT: -${other_discount:.2f}")
+    if loyalty_discount > 0.009:
+        lines.append(f"LOYALTY ({float(sale.get('loyalty_discount_pct', 0) or 0):g}%): -${loyalty_discount:.2f}")
     if credit_amt > 0.009:
         lines.append(f"EXCHANGE CREDIT: -${credit_amt:.2f}")
     lines.append(f"TOTAL: ${sale_total:.2f}")
@@ -156,6 +175,10 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     if wheel_prize:
         lines.append("")
         lines.append(f"Wheel prize: {wheel_prize}")
+    reward_message = str(sale.get("loyalty_reward_message", "") or "").strip()
+    if reward_message:
+        lines.append("")
+        lines.append(reward_message)
     lines.append("")
     policy_lines = return_policy_receipt_lines(sale)
     lines.extend(policy_lines)

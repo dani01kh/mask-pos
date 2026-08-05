@@ -180,6 +180,22 @@ class ReturnCreateIn(BaseModel):
     original_sale_id: int
     returned_lines: List[dict]
     notes: str = ""
+    customer_id: int | None = None
+    customer_phone: str = ""
+    loyalty_benefit_id: int | None = None
+    loyalty_discount_pct: float = 0.0
+    loyalty_discount_amount: float = 0.0
+
+class CustomerUpsertIn(BaseModel):
+    phone: str
+    name: str = ""
+
+class LoyaltyProgramIn(BaseModel):
+    enrollment_enabled: bool = False
+    spend_threshold: float = 100.0
+    discount_pct: float = 10.0
+    benefit_uses: int = 3
+    benefit_days: int = 30
 
 class ReturnVoidIn(BaseModel):
     return_id: int
@@ -584,6 +600,52 @@ def api_restore_product(p: ProductDeleteIn):
     return {"ok": bool(ok)}
 
 
+# ---------------- Customers + loyalty ----------------
+
+@app.get("/loyalty/program")
+def api_get_loyalty_program():
+    return L.get_loyalty_program()
+
+@app.post("/loyalty/program")
+def api_set_loyalty_program(p: LoyaltyProgramIn):
+    try:
+        return L.set_loyalty_program(
+            p.enrollment_enabled, p.spend_threshold, p.discount_pct,
+            p.benefit_uses, p.benefit_days,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+@app.get("/customers/by-phone")
+def api_customer_by_phone(phone: str):
+    try:
+        return {"customer": L.get_customer_by_phone(phone)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+@app.post("/customers/upsert")
+def api_upsert_customer(p: CustomerUpsertIn):
+    try:
+        return {"customer": L.upsert_customer(p.phone, p.name)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+@app.get("/customers")
+def api_list_customers(query: str = "", active_only: int = 0, limit: int = 500):
+    return {"items": L.list_customers(query, bool(active_only), limit)}
+
+@app.get("/customers/{customer_id}/loyalty")
+def api_customer_loyalty(customer_id: int):
+    return L.get_customer_loyalty_status(customer_id)
+
+@app.get("/customers/{customer_id}/analytics")
+def api_customer_analytics(customer_id: int, sale_limit: int = 500):
+    try:
+        return L.get_customer_analytics(customer_id, sale_limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
 # ---------------- Sales ----------------
 
 @app.post("/sales/create")
@@ -595,6 +657,11 @@ def api_create_sale(s: SaleCreateIn):
             s.customer_name,
             s.order_discount_total,
             s.notes,
+            s.customer_id,
+            s.customer_phone,
+            s.loyalty_benefit_id,
+            s.loyalty_discount_pct,
+            s.loyalty_discount_amount,
         )
         _cloud_enqueue("create", "sale", sale_id, _sale_payload(
             sale_id,
@@ -603,6 +670,11 @@ def api_create_sale(s: SaleCreateIn):
             customer_name=s.customer_name,
             order_discount_total=s.order_discount_total,
             notes=s.notes,
+            customer_id=s.customer_id,
+            customer_phone=s.customer_phone,
+            loyalty_benefit_id=s.loyalty_benefit_id,
+            loyalty_discount_pct=s.loyalty_discount_pct,
+            loyalty_discount_amount=s.loyalty_discount_amount,
         ))
         return {"sale_id": int(sale_id)}
     except ValueError as e:

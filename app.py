@@ -315,6 +315,9 @@ from backend import (
     list_products, update_product, update_product_details, list_inventory_movements,
     list_quick_products, update_product_barcode, restore_product,
     create_sale, get_sale_receipt_data,
+    get_loyalty_program, set_loyalty_program,
+    get_customer_by_phone, upsert_customer, get_customer_loyalty_status,
+    list_customers, get_customer_analytics,
     delete_product,
     _range_bounds,
     analytics_kpis_range,
@@ -1481,6 +1484,7 @@ class MaskPOS(tk.Tk):
         self.shift_history_page = None
         self.returns_page = None
         self.offers_page = None
+        self.customers_page = None
         self.settings_page = None
         self.ai_assistant_page = None
         self.inventory_tools_page = None
@@ -1501,6 +1505,7 @@ class MaskPOS(tk.Tk):
             "ShiftHistoryPage": lambda: ShiftHistoryPage(self.content_scroll_inner),
             "ReturnsPage": lambda: ReturnsPage(self.content_scroll_inner, cashier_page=self.cashier_page),
             "OffersPage": lambda: OffersPage(self.content_scroll_inner),
+            "CustomersPage": lambda: CustomersPage(self.content_scroll_inner),
             "SettingsPage": lambda: SettingsPage(self.content_scroll_inner),
             "AIAssistantPage": lambda: AIAssistantPage(self.content_scroll_inner),
             "InventoryToolsPage": lambda: InventoryToolsPage(self.content_scroll_inner),
@@ -1513,6 +1518,7 @@ class MaskPOS(tk.Tk):
             "ShiftHistoryPage": "shift_history_page",
             "ReturnsPage": "returns_page",
             "OffersPage": "offers_page",
+            "CustomersPage": "customers_page",
             "SettingsPage": "settings_page",
             "AIAssistantPage": "ai_assistant_page",
             "InventoryToolsPage": "inventory_tools_page",
@@ -1584,6 +1590,7 @@ class MaskPOS(tk.Tk):
 
         items.insert(2, ("#", "Shift History", "ShiftHistoryPage"))
         items.insert(max(0, len(items) - 1), ("$", "Offers", "OffersPage"))
+        items.insert(max(0, len(items) - 1), ("C", "Customers", "CustomersPage"))
 
         for icon, label, page in items:
             btn = tk.Frame(
@@ -1773,6 +1780,11 @@ class MaskPOS(tk.Tk):
         if page_name == "OffersPage":
             try:
                 self.offers_page.refresh_credit_status()
+            except Exception:
+                pass
+        if page_name == "CustomersPage":
+            try:
+                self.customers_page.refresh()
             except Exception:
                 pass
         if page_name == "ReturnsPage":
@@ -2395,6 +2407,15 @@ class MaskPOS(tk.Tk):
             if getattr(self, "_active_page", "") == "CashierPage" and hasattr(self, "cashier_page"):
                 w = event.widget
 
+                # Tab explicitly opens customer capture on the register. Keep
+                # normal Tab navigation inside customer/discount dialogs.
+                if key == "Tab" and w.winfo_toplevel() is self:
+                    try:
+                        self.cashier_page.open_customer_shortcut()
+                    except Exception:
+                        pass
+                    return "break"
+
                 # If typing in an Entry, let that Entry own the keystrokes.
                 # This is especially important for scan_entry: scanners type the
                 # barcode into the field and press Enter, so the global scan
@@ -2541,6 +2562,10 @@ class CashierPage(tk.Frame):
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
         self._wheel_receipt_label = ""
+        self.checkout_customer = None
+        self.checkout_loyalty = None
+        self._customer_skipped = False
+        self._checkout_loyalty_discount_amount = 0.0
 
         self._processing_sale = False
         self._shift_locked = False
@@ -2575,6 +2600,14 @@ class CashierPage(tk.Frame):
             self._wheel_prize_claimed = bool(active.get("wheel_prize_claimed", False))
             self._wheel_discount_pct = float(active.get("wheel_discount_pct") or 0.0)
             self._wheel_receipt_label = str(active.get("wheel_receipt_label") or "")
+            saved_customer = active.get("customer")
+            self.checkout_customer = dict(saved_customer) if isinstance(saved_customer, dict) else None
+            self._customer_skipped = bool(active.get("customer_skipped", False))
+            if self.checkout_customer and self.checkout_customer.get("id"):
+                try:
+                    self.checkout_loyalty = get_customer_loyalty_status(int(self.checkout_customer["id"]))
+                except Exception:
+                    self.checkout_loyalty = None
 
             held = []
             for raw_order in (raw.get("held_orders") or [])[:50]:
@@ -2599,6 +2632,8 @@ class CashierPage(tk.Frame):
             "wheel_prize_claimed": bool(getattr(self, "_wheel_prize_claimed", False)) if include_active else False,
             "wheel_discount_pct": float(getattr(self, "_wheel_discount_pct", 0.0) or 0.0) if include_active else 0.0,
             "wheel_receipt_label": str(getattr(self, "_wheel_receipt_label", "") or "") if include_active else "",
+            "customer": copy.deepcopy(getattr(self, "checkout_customer", None)) if include_active else None,
+            "customer_skipped": bool(getattr(self, "_customer_skipped", False)) if include_active else False,
         }
         payload = {
             "version": 1,
@@ -2643,7 +2678,7 @@ class CashierPage(tk.Frame):
         messagebox.showinfo(
             "Cash Register Shortcuts",
             "F1  Show this help\nCtrl+Z  Undo last cart change\n+ / -  Change selected quantity\n"
-            "Delete  Remove selected item\nEnter  Continue checkout\nEscape  Cancel/back\n\n"
+            "Delete  Remove selected item\nTab  Add/find customer\nEnter  Continue checkout\nEscape  Cancel/back\n\n"
             "Smart quantity: type 5* and press Enter, then scan the product.",
             parent=self,
         )
@@ -4559,6 +4594,10 @@ class CashierPage(tk.Frame):
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
         self._wheel_receipt_label = ""
+        self.checkout_customer = None
+        self.checkout_loyalty = None
+        self._customer_skipped = False
+        self._checkout_loyalty_discount_amount = 0.0
         self.refresh_cart()
         self.refresh_picker()
         self.scan_entry.focus()
@@ -4583,6 +4622,8 @@ class CashierPage(tk.Frame):
             "wheel_prize_claimed": bool(getattr(self, "_wheel_prize_claimed", False)),
             "wheel_discount_pct": float(getattr(self, "_wheel_discount_pct", 0.0) or 0.0),
             "wheel_receipt_label": str(getattr(self, "_wheel_receipt_label", "") or ""),
+            "customer": copy.deepcopy(getattr(self, "checkout_customer", None)),
+            "customer_skipped": bool(getattr(self, "_customer_skipped", False)),
             "total": total,
         }
 
@@ -4606,6 +4647,9 @@ class CashierPage(tk.Frame):
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
         self._wheel_receipt_label = ""
+        self.checkout_customer = None
+        self.checkout_loyalty = None
+        self._customer_skipped = False
         self.set_exchange_credit_balance(0.0)
         try:
             self._hide_right_panels()
@@ -4689,6 +4733,14 @@ class CashierPage(tk.Frame):
             self._wheel_prize_claimed = bool(order.get("wheel_prize_claimed", False))
             self._wheel_discount_pct = float(order.get("wheel_discount_pct") or 0.0)
             self._wheel_receipt_label = str(order.get("wheel_receipt_label") or "")
+            saved_customer = order.get("customer")
+            self.checkout_customer = dict(saved_customer) if isinstance(saved_customer, dict) else None
+            self._customer_skipped = bool(order.get("customer_skipped", False))
+            if self.checkout_customer and self.checkout_customer.get("id"):
+                try:
+                    self.checkout_loyalty = get_customer_loyalty_status(int(self.checkout_customer["id"]))
+                except Exception:
+                    self.checkout_loyalty = None
             try:
                 self.held_orders.remove(order)
             except Exception:
@@ -4814,8 +4866,8 @@ class CashierPage(tk.Frame):
     def advance_checkout_with_enter(self):
         """Give Enter one predictable meaning throughout the register.
 
-        From the cart, Enter opens payment after materializing and validating
-        the review. From payment, the next Enter completes the sale.
+        From the cart, Enter opens Review Sale and stops there. Enter never
+        opens customer capture; that requires an explicit button click.
         """
         if getattr(self, "_processing_sale", False):
             return
@@ -4824,8 +4876,6 @@ class CashierPage(tk.Frame):
             if not self.cart_lines:
                 return
             self._show_review_panel()
-            if str(getattr(self, "_stage", "") or "") == "review":
-                self.invoke_primary_action()
             return
         self.invoke_primary_action()
 
@@ -4897,6 +4947,121 @@ class CashierPage(tk.Frame):
             self._set_stage("cart", "Checkout", self.checkout, enabled=(len(self.cart_lines) > 0))
         except Exception:
             pass
+
+    def _capture_checkout_customer(self, allow_skip=True):
+        """Find or create the customer before payment. Returns saved/skip/cancel."""
+        result = {"value": "cancel"}
+        top = self.winfo_toplevel()
+        win = tk.Toplevel(top)
+        win.title("Customer")
+        win.geometry("500x410")
+        win.minsize(440, 360)
+        win.configure(bg=UI.CONTENT_BG)
+        win.transient(top)
+        win.grab_set()
+
+        card = Card(win, padx=18, pady=18)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        HeaderBar(card.inner, "Customer", "Lebanese numbers default to +961. Use +country code for other countries.").pack(fill="x")
+
+        current = getattr(self, "checkout_customer", None) or {}
+        phone_var = tk.StringVar(value=str(row_get(current, "phone_e164", "") or ""))
+        name_var = tk.StringVar(value=str(row_get(current, "name", "") or ""))
+        status_var = tk.StringVar(value="Enter the phone number to find an existing customer.")
+
+        tk.Label(card.inner, text="Phone number", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(14, 4))
+        phone_entry = tk.Entry(card.inner, textvariable=phone_var, font=("Segoe UI", 15), bd=1, relief="solid")
+        phone_entry.pack(fill="x", ipady=7)
+        tk.Label(card.inner, text="Customer name (required the first time)", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(12, 4))
+        name_entry = tk.Entry(card.inner, textvariable=name_var, font=("Segoe UI", 15), bd=1, relief="solid")
+        name_entry.pack(fill="x", ipady=7)
+        tk.Label(card.inner, textvariable=status_var, wraplength=430, justify="left",
+                 font=UI.FONT_SM, bg=UI.CARD, fg=UI.PRIMARY).pack(anchor="w", pady=(10, 4))
+
+        def lookup(show_errors=True):
+            try:
+                found = get_customer_by_phone(phone_var.get())
+            except Exception as exc:
+                if show_errors:
+                    messagebox.showerror("Customer", str(exc), parent=win)
+                return None
+            if found:
+                name_var.set(str(row_get(found, "name", "") or ""))
+                try:
+                    loyalty = get_customer_loyalty_status(int(row_get(found, "id", 0) or 0))
+                    benefit = (loyalty or {}).get("benefit") or {}
+                except Exception:
+                    benefit = {}
+                if benefit:
+                    uses_limit = row_get(benefit, "uses_limit", None)
+                    used = int(row_get(benefit, "uses_used", 0) or 0)
+                    uses_text = "unlimited uses" if uses_limit is None else f"{max(0, int(uses_limit)-used)} uses left"
+                    expiry = str(row_get(benefit, "expires_at", "") or "no expiry")
+                    status_var.set(f"Existing customer · {float(row_get(benefit, 'discount_pct', 0) or 0):g}% active · {uses_text} · until {expiry}")
+                else:
+                    status_var.set("Existing customer · no active loyalty discount.")
+            else:
+                status_var.set("New customer. Enter their name, then save.")
+            return found
+
+        def save():
+            found = lookup(show_errors=True)
+            if found is None and not str(name_var.get() or "").strip():
+                messagebox.showerror("Customer", "Enter the customer's name the first time.", parent=win)
+                name_entry.focus_set()
+                return
+            try:
+                customer = upsert_customer(phone_var.get(), name_var.get())
+                loyalty = get_customer_loyalty_status(int(row_get(customer, "id", 0) or 0))
+            except Exception as exc:
+                messagebox.showerror("Customer", str(exc), parent=win)
+                return
+            self.checkout_customer = dict(customer or {})
+            self.checkout_loyalty = loyalty or {}
+            self._customer_skipped = False
+            self._save_cashier_recovery()
+            result["value"] = "saved"
+            win.destroy()
+
+        def skip():
+            self.checkout_customer = None
+            self.checkout_loyalty = None
+            self._customer_skipped = True
+            self._save_cashier_recovery()
+            result["value"] = "skip"
+            win.destroy()
+
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(fill="x", side="bottom", pady=(14, 0))
+        GhostButton(buttons, "Cancel", win.destroy).pack(side="right")
+        if allow_skip:
+            GhostButton(buttons, "Skip Customer", skip).pack(side="right", padx=(0, 8))
+        GhostButton(buttons, "Find", lambda: lookup(True)).pack(side="left")
+        PrimaryButton(buttons, "Save Customer", save).pack(side="right", padx=(0, 8))
+        phone_entry.bind("<Return>", lambda _e: lookup(True))
+        phone_entry.focus_set()
+        win.wait_window()
+        return result["value"]
+
+    def _clear_checkout_customer(self):
+        self.checkout_customer = None
+        self.checkout_loyalty = None
+        self._customer_skipped = False
+        self._checkout_loyalty_discount_amount = 0.0
+        self._save_cashier_recovery()
+        if getattr(self, "review_frame", None) is not None:
+            self._show_review_panel()
+
+    def open_customer_shortcut(self):
+        """Tab opens customer capture before payment; no customer means skip."""
+        if getattr(self, "_processing_sale", False):
+            return
+        stage = str(getattr(self, "_stage", "cart") or "cart")
+        if stage == "cash":
+            return
+        outcome = self._capture_checkout_customer(allow_skip=True)
+        if outcome in ("saved", "skip") and stage == "review":
+            self._show_review_panel()
 
     def _show_review_panel(self):
         if not self.cart_lines:
@@ -4990,6 +5155,50 @@ class CashierPage(tk.Frame):
 
         top_actions = tk.Frame(rf, bg=UI.CARD)
         top_actions.pack(fill="x", pady=(2, 0))
+
+        customer_box = tk.Frame(rf, bg=UI.SURFACE, highlightthickness=1, highlightbackground=UI.BORDER)
+        customer_box.pack(fill="x", pady=(10, 0), ipady=7)
+        customer_text = tk.StringVar(value="")
+        customer_status = tk.StringVar(value="")
+        customer_labels = tk.Frame(customer_box, bg=UI.SURFACE)
+        customer_labels.pack(side="left", fill="x", expand=True, padx=10)
+        tk.Label(customer_labels, textvariable=customer_text, font=UI.FONT_MD, bg=UI.SURFACE, fg=UI.TEXT).pack(anchor="w")
+        tk.Label(customer_labels, textvariable=customer_status, font=UI.FONT_SM, bg=UI.SURFACE, fg=UI.PRIMARY).pack(anchor="w")
+
+        def change_customer():
+            outcome = self._capture_checkout_customer(allow_skip=True)
+            if outcome in ("saved", "skip"):
+                self._show_review_panel()
+
+        customer_btns = tk.Frame(customer_box, bg=UI.SURFACE)
+        customer_btns.pack(side="right", padx=8)
+        GhostButton(customer_btns, "Customer", change_customer).pack(side="left")
+        if getattr(self, "checkout_customer", None):
+            GhostButton(customer_btns, "Clear", self._clear_checkout_customer).pack(side="left", padx=(6, 0))
+
+        customer = getattr(self, "checkout_customer", None) or {}
+        loyalty = getattr(self, "checkout_loyalty", None) or {}
+        benefit = loyalty.get("benefit") or {}
+        if customer:
+            customer_text.set(f"{row_get(customer, 'name', '') or 'Customer'} · {row_get(customer, 'phone_e164', '')}")
+            if benefit:
+                limit = row_get(benefit, "uses_limit", None)
+                used = int(row_get(benefit, "uses_used", 0) or 0)
+                left = "unlimited uses" if limit is None else f"{max(0, int(limit)-used)} uses left"
+                expiry = str(row_get(benefit, "expires_at", "") or "no expiry")
+                customer_status.set(f"Automatic {float(row_get(benefit, 'discount_pct', 0) or 0):g}% loyalty discount · {left} · {expiry}")
+            else:
+                program = loyalty.get("program") or {}
+                if int(row_get(program, "enrollment_enabled", 0) or 0):
+                    customer_status.set(f"No active reward · purchases of {money(row_get(program, 'spend_threshold', 0))}+ earn the next reward")
+                else:
+                    customer_status.set("No active reward · new loyalty activations are paused")
+        elif getattr(self, "_customer_skipped", False):
+            customer_text.set("Customer skipped for this sale")
+            customer_status.set("No customer history or loyalty reward will be linked.")
+        else:
+            customer_text.set("No customer selected")
+            customer_status.set("Optional: press Tab or Customer to link this sale. Leave blank to skip.")
 
         review_table = tk.Frame(rf, bg=UI.CARD, highlightthickness=1, highlightbackground=UI.BORDER)
         review_table.pack(fill="both", expand=True, pady=(12, 12))
@@ -5124,6 +5333,25 @@ class CashierPage(tk.Frame):
                     else:
                         ln["line_total"] = round(target_total * (base_totals[i] / base_sum), 2)
                         new_sum += ln["line_total"]
+
+            # Loyalty is applied after all item and manual/order offers. Its
+            # exact amount is saved separately for receipts and analytics.
+            self._checkout_loyalty_discount_amount = 0.0
+            active = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
+            loyalty_pct = max(0.0, min(100.0, float(row_get(active, "discount_pct", 0) or 0.0)))
+            loyalty_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
+            if active and loyalty_pct > 0.0 and loyalty_base > 0.0:
+                loyalty_target = whole_money_round_up(loyalty_base * (1.0 - loyalty_pct / 100.0))
+                loyalty_target = max(0.0, min(loyalty_base, loyalty_target))
+                self._checkout_loyalty_discount_amount = round(loyalty_base - loyalty_target, 2)
+                running = 0.0
+                source = [float(x.get("line_total") or 0.0) for x in sale_lines]
+                for i, ln in enumerate(sale_lines):
+                    if i == len(sale_lines) - 1:
+                        ln["line_total"] = round(max(0.0, loyalty_target - running), 2)
+                    else:
+                        ln["line_total"] = round(loyalty_target * (source[i] / loyalty_base), 2)
+                        running += ln["line_total"]
             return sale_lines
 
         def refresh_review():
@@ -5156,6 +5384,10 @@ class CashierPage(tk.Frame):
                 ))
 
             self.review_total_var.set(f"Subtotal: {money(total)}")
+            if float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0) > 0.005:
+                self.review_total_var.set(
+                    f"Loyalty saved {money(self._checkout_loyalty_discount_amount)} · Total: {money(total)}"
+                )
 
             try:
                 self._sync_bon_credit_balance()
@@ -5379,6 +5611,14 @@ class CashierPage(tk.Frame):
 
         tk.Label(self.cash_frame, text=f"Subtotal: {money(total)}", font=("Segoe UI", 14, "bold"), bg=UI.CARD,
                  fg=UI.TEXT).pack(anchor="w", pady=(8, 2))
+        loyalty_amount = float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0)
+        active_loyalty = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
+        if loyalty_amount > 0.005:
+            tk.Label(
+                self.cash_frame,
+                text=f"Loyalty discount ({float(row_get(active_loyalty, 'discount_pct', 0) or 0):g}%): -{money(loyalty_amount)}",
+                font=UI.FONT_MD, bg=UI.CARD, fg=UI.SUCCESS,
+            ).pack(anchor="w", pady=(0, 2))
         if applied_credit > 0:
             credit_label = "Bon credit" if getattr(self, "exchange_bon_codes", []) else "Exchange credit"
             tk.Label(self.cash_frame, text=f"{credit_label}: -{money(applied_credit)}", font=UI.FONT_MD, bg=UI.CARD,
@@ -5685,8 +5925,20 @@ class CashierPage(tk.Frame):
 
 
                 try:
-                    sale_id = create_sale(sale_lines, payment_method=pm, customer_name="",
-                                          order_discount_total=odt, notes=notes)
+                    customer = getattr(self, "checkout_customer", None) or {}
+                    benefit = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
+                    sale_id = create_sale(
+                        sale_lines,
+                        payment_method=pm,
+                        customer_name=str(row_get(customer, "name", "") or ""),
+                        order_discount_total=odt,
+                        notes=notes,
+                        customer_id=row_get(customer, "id", None),
+                        customer_phone=str(row_get(customer, "phone_e164", "") or ""),
+                        loyalty_benefit_id=row_get(benefit, "id", None),
+                        loyalty_discount_pct=float(row_get(benefit, "discount_pct", 0) or 0.0),
+                        loyalty_discount_amount=float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0),
+                    )
                     sale_saved = True
                 except KeyError as e:
                     raise RuntimeError(
@@ -5756,6 +6008,10 @@ class CashierPage(tk.Frame):
                 self._wheel_prize_claimed = False
                 self._wheel_discount_pct = 0.0
                 self._wheel_receipt_label = ""
+                self.checkout_customer = None
+                self.checkout_loyalty = None
+                self._customer_skipped = False
+                self._checkout_loyalty_discount_amount = 0.0
                 remaining_credit = _register_credit_after_sale(
                     credit,
                     applied_credit,
@@ -5781,6 +6037,10 @@ class CashierPage(tk.Frame):
                     self._wheel_prize_claimed = False
                     self._wheel_discount_pct = 0.0
                     self._wheel_receipt_label = ""
+                    self.checkout_customer = None
+                    self.checkout_loyalty = None
+                    self._customer_skipped = False
+                    self._checkout_loyalty_discount_amount = 0.0
                     remaining_credit = _register_credit_after_sale(
                         credit,
                         applied_credit,
@@ -14247,6 +14507,175 @@ class ReturnsPage(tk.Frame):
                 self._processing_return = False
                 self._recalc_credit()
 
+# ---------------- CUSTOMERS PAGE ----------------
+
+class CustomersPage(tk.Frame):
+    def __init__(self, parent):
+        super().__init__(parent, bg=UI.CONTENT_BG)
+        self._rows = {}
+        wrap = tk.Frame(self, bg=UI.CONTENT_BG)
+        wrap.pack(fill="both", expand=True, padx=(10 if UI.COMPACT else 18), pady=(10 if UI.COMPACT else 18))
+        header = Card(wrap, padx=18, pady=18)
+        header.pack(fill="x")
+        HeaderBar(header.inner, "Customers", "Phone-linked purchases, loyalty status, spending, savings, and visit history.").pack(fill="x")
+
+        controls = tk.Frame(header.inner, bg=UI.CARD)
+        controls.pack(fill="x", pady=(12, 0))
+        self.query_var = tk.StringVar(value="")
+        self.active_only_var = tk.BooleanVar(value=False)
+        query = tk.Entry(controls, textvariable=self.query_var, font=("Segoe UI", 13), width=28, bd=1, relief="solid")
+        query.pack(side="left", ipady=5)
+        query.bind("<Return>", lambda _e: self.refresh())
+        tk.Checkbutton(
+            controls, text="Show active loyalty discounts only", variable=self.active_only_var, command=self.refresh,
+            bg=UI.CARD, fg=UI.TEXT, selectcolor=UI.CARD, activebackground=UI.CARD,
+        ).pack(side="left", padx=12)
+        GhostButton(controls, "Search", self.refresh).pack(side="left")
+        self.summary_var = tk.StringVar(value="")
+        tk.Label(controls, textvariable=self.summary_var, font=UI.FONT_MD, bg=UI.CARD, fg=UI.PRIMARY).pack(side="right")
+
+        card = Card(wrap, padx=12, pady=12)
+        card.pack(fill="both", expand=True, pady=(14, 0))
+        cols = ("name", "phone", "purchases", "spent", "last", "reward")
+        self.tree = ttk.Treeview(card.inner, columns=cols, show="headings", height=18)
+        for col, title, width, anchor in [
+            ("name", "Customer", 180, "w"), ("phone", "Phone", 150, "w"),
+            ("purchases", "Purchases", 80, "center"), ("spent", "Total spent", 105, "e"),
+            ("last", "Last purchase", 155, "w"), ("reward", "Loyalty", 190, "w"),
+        ]:
+            self.tree.heading(col, text=title)
+            self.tree.column(col, width=width, anchor=anchor, stretch=(col in {"name", "reward"}))
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<Double-1>", lambda _e: self.open_selected())
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(fill="x", pady=(10, 0))
+        PrimaryButton(buttons, "Open Customer", self.open_selected).pack(side="left")
+        GhostButton(buttons, "Refresh", self.refresh).pack(side="left", padx=(8, 0))
+
+    def refresh(self):
+        try:
+            rows = list_customers(self.query_var.get(), self.active_only_var.get(), 2000) or []
+        except Exception as exc:
+            messagebox.showerror("Customers", str(exc), parent=self)
+            return
+        self._rows = {}
+        self.tree.delete(*self.tree.get_children())
+        total_spent = 0.0
+        active_count = 0
+        for row in rows:
+            cid = int(row_get(row, "id", 0) or 0)
+            if not cid:
+                continue
+            self._rows[str(cid)] = dict(row)
+            total_spent += float(row_get(row, "total_spent", 0) or 0)
+            benefit_id = row_get(row, "active_benefit_id", None)
+            if benefit_id:
+                active_count += 1
+                expiry = str(row_get(row, "benefit_expires_at", "") or "no expiry")
+                reward = f"{float(row_get(row, 'active_discount_pct', 0) or 0):g}% active · {expiry}"
+            else:
+                reward = "No active reward"
+            self.tree.insert("", tk.END, iid=str(cid), values=(
+                row_get(row, "name", "") or "Unnamed",
+                row_get(row, "phone_e164", ""),
+                int(row_get(row, "purchase_count", 0) or 0),
+                money(row_get(row, "total_spent", 0) or 0),
+                row_get(row, "last_purchase_at", "") or "—",
+                reward,
+            ))
+        self.summary_var.set(f"{len(rows)} customers · {active_count} active · {money(total_spent)} spent")
+
+    def open_selected(self):
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showinfo("Customers", "Select a customer first.", parent=self)
+            return
+        customer_id = int(selected[0])
+        try:
+            data = get_customer_analytics(customer_id, 1000) or {}
+        except Exception as exc:
+            messagebox.showerror("Customer", str(exc), parent=self)
+            return
+        customer = data.get("customer") or {}
+        summary = data.get("summary") or {}
+        benefits = data.get("benefits") or []
+        active = next((b for b in benefits if str(row_get(b, "status", "")) == "ACTIVE"), None)
+
+        win = tk.Toplevel(self)
+        win.title(str(row_get(customer, "name", "") or "Customer"))
+        win.geometry("880x650")
+        win.minsize(700, 520)
+        win.configure(bg=UI.CONTENT_BG)
+        win.transient(self.winfo_toplevel())
+        outer = Card(win, padx=16, pady=16)
+        outer.pack(fill="both", expand=True, padx=14, pady=14)
+        HeaderBar(
+            outer.inner,
+            str(row_get(customer, "name", "") or "Customer"),
+            str(row_get(customer, "phone_e164", "") or ""),
+        ).pack(fill="x")
+
+        stats = tk.Frame(outer.inner, bg=UI.CARD)
+        stats.pack(fill="x", pady=(12, 10))
+        stat_values = [
+            ("Purchases", str(int(row_get(summary, "purchase_count", 0) or 0))),
+            ("Total spent", money(row_get(summary, "total_spent", 0) or 0)),
+            ("Average", money(row_get(summary, "average_purchase", 0) or 0)),
+            ("Loyalty savings", money(row_get(summary, "loyalty_savings", 0) or 0)),
+        ]
+        for i, (label, value) in enumerate(stat_values):
+            box = tk.Frame(stats, bg=UI.SURFACE, highlightthickness=1, highlightbackground=UI.BORDER)
+            box.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 5, 0), ipadx=10, ipady=8)
+            stats.grid_columnconfigure(i, weight=1)
+            tk.Label(box, text=value, font=("Segoe UI", 14, "bold"), bg=UI.SURFACE, fg=UI.TEXT).pack()
+            tk.Label(box, text=label, font=UI.FONT_SM, bg=UI.SURFACE, fg=UI.MUTED).pack()
+        if active:
+            limit = row_get(active, "uses_limit", None)
+            uses = "unlimited uses" if limit is None else f"{max(0, int(limit)-int(row_get(active, 'uses_used', 0) or 0))} uses left"
+            loyalty_text = f"Active reward: {float(row_get(active, 'discount_pct', 0) or 0):g}% · {uses} · expires {row_get(active, 'expires_at', '') or 'never'}"
+        else:
+            loyalty_text = "No active loyalty reward"
+        tk.Label(outer.inner, text=loyalty_text, font=UI.FONT_MD, bg=UI.CARD,
+                 fg=(UI.SUCCESS if active else UI.MUTED)).pack(anchor="w", pady=(0, 8))
+
+        cols = ("date", "receipt", "amount", "payment", "discount", "status")
+        tree = ttk.Treeview(outer.inner, columns=cols, show="headings", height=14)
+        for col, title, width, anchor in [
+            ("date", "Date / time", 155, "w"), ("receipt", "Receipt", 90, "center"),
+            ("amount", "Paid", 95, "e"), ("payment", "Payment", 120, "w"),
+            ("discount", "Loyalty saved", 115, "e"), ("status", "Status", 70, "center"),
+        ]:
+            tree.heading(col, text=title); tree.column(col, width=width, anchor=anchor)
+        sale_ids = {}
+        for sale in data.get("sales") or []:
+            sid = int(row_get(sale, "id", 0) or 0)
+            sale_ids[str(sid)] = sid
+            voided = bool(int(row_get(sale, "is_voided", 0) or 0))
+            tree.insert("", tk.END, iid=str(sid), values=(
+                row_get(sale, "created_at", ""), row_get(sale, "receipt_code", "") or sid,
+                money(row_get(sale, "total_amount", 0) or 0), row_get(sale, "payment_method", ""),
+                money(row_get(sale, "loyalty_discount_amount", 0) or 0), "VOID" if voided else "Active",
+            ))
+        tree.pack(fill="both", expand=True, pady=(4, 10))
+
+        def reprint():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo("Receipt", "Select a purchase first.", parent=win); return
+            try:
+                sale, items = get_sale_receipt_data(sale_ids[sel[0]])
+                ok = bool(print_configured_receipt(get_store_name(), sale, items))
+            except Exception as exc:
+                messagebox.showerror("Receipt", str(exc), parent=win); return
+            if not ok:
+                messagebox.showwarning("Receipt", "Receipt was not sent. Check the configured printer.", parent=win)
+
+        buttons = tk.Frame(outer.inner, bg=UI.CARD)
+        buttons.pack(fill="x")
+        PrimaryButton(buttons, "Reprint Selected", reprint).pack(side="left")
+        GhostButton(buttons, "Close", win.destroy).pack(side="right")
+
+
 # ---------------- OFFERS PAGE ----------------
 
 class OffersPage(tk.Frame):
@@ -14317,8 +14746,18 @@ class OffersPage(tk.Frame):
         ).pack(anchor="w", pady=(6, 14))
         PrimaryButton(wheel.inner, "Manage Spin Wheel", self._open_spin_wheel_manager).pack(anchor="w")
 
+        loyalty = Card(body, padx=18, pady=18)
+        loyalty.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        tk.Label(loyalty.inner, text="Customer Loyalty", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        tk.Label(
+            loyalty.inner,
+            text="Set the qualifying purchase, automatic discount, allowed uses, and validity period. Pausing only stops new rewards.",
+            font=UI.FONT_MD, bg=UI.CARD, fg=UI.MUTED, wraplength=900, justify="left",
+        ).pack(anchor="w", pady=(6, 14))
+        PrimaryButton(loyalty.inner, "Manage Customer Loyalty", self._open_loyalty_manager).pack(anchor="w")
+
         bon = Card(body, padx=18, pady=18)
-        bon.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        bon.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         tk.Label(bon.inner, text="Store Credit Bon", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
 
         form = tk.Frame(bon.inner, bg=UI.CARD)
@@ -14369,7 +14808,7 @@ class OffersPage(tk.Frame):
         GhostButton(recent_btns, "Reprint Selected", self._reprint_selected_offer_bon).pack(side="left")
 
         credit = Card(body, padx=18, pady=18)
-        credit.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        credit.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         tk.Label(credit.inner, text="Pending Store Credit", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
         self.credit_status_var = tk.StringVar(value="")
         tk.Label(credit.inner, textvariable=self.credit_status_var, font=UI.FONT_MD, bg=UI.CARD, fg=UI.MUTED).pack(
@@ -14386,6 +14825,108 @@ class OffersPage(tk.Frame):
 
     def _open_spin_wheel_manager(self):
         return _spin_wheel_manager_window(self)
+
+    def _open_loyalty_manager(self):
+        win = tk.Toplevel(self)
+        win.title("Customer Loyalty")
+        win.geometry("650x600")
+        win.minsize(540, 540)
+        win.configure(bg=UI.CONTENT_BG)
+        win.transient(self.winfo_toplevel())
+        win.grab_set()
+        card = Card(win, padx=18, pady=18)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        HeaderBar(card.inner, "Customer Loyalty", "A qualifying sale earns a reward for later visits. Active rewards never renew early.").pack(fill="x")
+
+        try:
+            cfg = get_loyalty_program() or {}
+        except Exception as exc:
+            messagebox.showerror("Customer Loyalty", str(exc), parent=win)
+            win.destroy()
+            return
+
+        program_status_var = tk.StringVar(
+            value="ACTIVE" if bool(int(row_get(cfg, "enrollment_enabled", 0) or 0)) else "PAUSED"
+        )
+        threshold_var = tk.StringVar(value=f"{float(row_get(cfg, 'spend_threshold', 100) or 100):g}")
+        pct_var = tk.StringVar(value=f"{float(row_get(cfg, 'discount_pct', 10) or 10):g}")
+        uses_var = tk.StringVar(value=str(int(row_get(cfg, "benefit_uses", 3) or 0)))
+        days_var = tk.StringVar(value=str(int(row_get(cfg, "benefit_days", 30) or 0)))
+
+        # Keep the main actions at the top so Save is always visible on smaller
+        # screens without maximizing the window.
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(fill="x", pady=(12, 0))
+        GhostButton(buttons, "Close", win.destroy).pack(side="right")
+        PrimaryButton(buttons, "Save Changes", lambda: save()).pack(side="right", padx=(0, 8))
+
+        tk.Label(card.inner, text="Program status", font=("Segoe UI", 11, "bold"),
+                 bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(16, 6))
+        status_box = tk.Frame(card.inner, bg=UI.SURFACE, highlightthickness=1, highlightbackground=UI.BORDER)
+        status_box.pack(fill="x", pady=(0, 6), ipady=4)
+        tk.Radiobutton(
+            status_box,
+            text="ACTIVE - customers can earn new rewards",
+            variable=program_status_var, value="ACTIVE",
+            bg=UI.SURFACE, fg=UI.TEXT, selectcolor=UI.SURFACE,
+            activebackground=UI.SURFACE, font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=(6, 2))
+        tk.Radiobutton(
+            status_box,
+            text="PAUSED - do not issue any new rewards",
+            variable=program_status_var, value="PAUSED",
+            bg=UI.SURFACE, fg=UI.TEXT, selectcolor=UI.SURFACE,
+            activebackground=UI.SURFACE, font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=(2, 6))
+        tk.Label(
+            card.inner,
+            text="Important: PAUSED only stops new rewards. Customers who already have an active reward keep it until it expires or is used.",
+            font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED,
+            wraplength=570, justify="left",
+        ).pack(anchor="w", pady=(0, 12))
+
+        form = tk.Frame(card.inner, bg=UI.CARD)
+        form.pack(fill="x")
+        fields = [
+            ("Qualifying purchase ($)", threshold_var, "Example: 100"),
+            ("Automatic discount (%)", pct_var, "Example: 10"),
+            ("Discounted purchases", uses_var, "0 = unlimited uses"),
+            ("Validity period (days)", days_var, "0 = never expires"),
+        ]
+        for row, (label, var, hint) in enumerate(fields):
+            tk.Label(form, text=label, font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).grid(row=row, column=0, sticky="w", pady=7)
+            entry = tk.Entry(form, textvariable=var, font=("Segoe UI", 13), width=14, bd=1, relief="solid")
+            entry.grid(row=row, column=1, sticky="w", padx=(14, 10), pady=7, ipady=4)
+            tk.Label(form, text=hint, font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED).grid(row=row, column=2, sticky="w", pady=7)
+
+        try:
+            active_count = len(list_customers("", True, 5000) or [])
+        except Exception:
+            active_count = 0
+        tk.Label(
+            card.inner,
+            text=f"Customers with an active reward now: {active_count}",
+            font=UI.FONT_MD, bg=UI.CARD, fg=UI.PRIMARY,
+        ).pack(anchor="w", pady=(16, 4))
+        tk.Label(
+            card.inner,
+            text="The qualifying purchase itself is not discounted. The reward starts on the customer's next purchase. Purchases made while it is active do not extend its date or uses.",
+            font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED, wraplength=540, justify="left",
+        ).pack(anchor="w", pady=(2, 10))
+
+        def save():
+            try:
+                saved = set_loyalty_program(
+                    program_status_var.get() == "ACTIVE", float(threshold_var.get()), float(pct_var.get()),
+                    int(uses_var.get()), int(days_var.get()),
+                )
+            except Exception as exc:
+                messagebox.showerror("Customer Loyalty", str(exc), parent=win)
+                return
+            state = "enabled" if int(row_get(saved, "enrollment_enabled", 0) or 0) else "paused for new rewards"
+            messagebox.showinfo("Customer Loyalty", f"Loyalty program saved and {state}.", parent=win)
+            win.destroy()
+
 
     def _open_warehouse_paper_manager(self):
         return _warehouse_paper_window(self)

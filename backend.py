@@ -2559,9 +2559,66 @@ def delete_product(product_id):
     return bool(_remote_post("/products/delete", {"product_id": product_id}).get("ok", True))
 
 
-def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes=""):
+def get_loyalty_program():
     if _use_local_db():
-        sale_id = _local().create_sale(cart_lines, payment_method, customer_name, order_discount_total, notes)
+        return _local().get_loyalty_program()
+    return _remote_get("/loyalty/program")
+
+
+def set_loyalty_program(enrollment_enabled, spend_threshold, discount_pct, benefit_uses=0, benefit_days=0):
+    payload = {
+        "enrollment_enabled": bool(enrollment_enabled),
+        "spend_threshold": float(spend_threshold),
+        "discount_pct": float(discount_pct),
+        "benefit_uses": int(benefit_uses or 0),
+        "benefit_days": int(benefit_days or 0),
+    }
+    if _use_local_db():
+        return _local().set_loyalty_program(**payload)
+    return _remote_post("/loyalty/program", payload)
+
+
+def get_customer_by_phone(phone):
+    if _use_local_db():
+        return _local().get_customer_by_phone(phone)
+    return _remote_get("/customers/by-phone", {"phone": str(phone or "")}).get("customer")
+
+
+def upsert_customer(phone, name=""):
+    if _use_local_db():
+        return _local().upsert_customer(phone, name)
+    return _remote_post("/customers/upsert", {"phone": str(phone or ""), "name": str(name or "")}).get("customer")
+
+
+def get_customer_loyalty_status(customer_id):
+    if _use_local_db():
+        return _local().get_customer_loyalty_status(customer_id)
+    return _remote_get(f"/customers/{int(customer_id)}/loyalty")
+
+
+def list_customers(query="", active_only=False, limit=500):
+    if _use_local_db():
+        return _local().list_customers(query, active_only, limit)
+    return _remote_get("/customers", {
+        "query": str(query or ""), "active_only": int(bool(active_only)), "limit": int(limit or 500)
+    }).get("items", [])
+
+
+def get_customer_analytics(customer_id, sale_limit=500):
+    if _use_local_db():
+        return _local().get_customer_analytics(customer_id, sale_limit)
+    return _remote_get(f"/customers/{int(customer_id)}/analytics", {"sale_limit": int(sale_limit or 500)})
+
+
+def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes="",
+                customer_id=None, customer_phone="", loyalty_benefit_id=None,
+                loyalty_discount_pct=0.0, loyalty_discount_amount=0.0):
+    if _use_local_db():
+        sale_id = _local().create_sale(
+            cart_lines, payment_method, customer_name, order_discount_total, notes,
+            customer_id, customer_phone, loyalty_benefit_id,
+            loyalty_discount_pct, loyalty_discount_amount,
+        )
         payload = {
             "sale_id": int(sale_id or 0),
             "cart_lines": _cart_lines_with_product_barcodes_local(cart_lines),
@@ -2569,6 +2626,11 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             "customer_name": customer_name,
             "order_discount_total": order_discount_total,
             "notes": notes,
+            "customer_id": customer_id,
+            "customer_phone": customer_phone,
+            "loyalty_benefit_id": loyalty_benefit_id,
+            "loyalty_discount_pct": loyalty_discount_pct,
+            "loyalty_discount_amount": loyalty_discount_amount,
         }
         try:
             sale, items = _local().get_sale_receipt_data(sale_id)
@@ -2583,7 +2645,12 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
         "payment_method": payment_method,
         "customer_name": customer_name,
         "order_discount_total": order_discount_total,
-        "notes": notes
+        "notes": notes,
+        "customer_id": customer_id,
+        "customer_phone": customer_phone,
+        "loyalty_benefit_id": loyalty_benefit_id,
+        "loyalty_discount_pct": loyalty_discount_pct,
+        "loyalty_discount_amount": loyalty_discount_amount,
     })
     return int(j.get("sale_id") or 0)
 
