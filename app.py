@@ -308,6 +308,7 @@ from backend import (
     get_backend_config,
     set_backend_config,
     verify_mode_admin_password,
+    change_mode_admin_password,
     cloud_sync_status,
     cloud_sync_now,
     connection_role, is_connected, last_ok_age_seconds, stop_backend,
@@ -632,6 +633,16 @@ def money(x) -> str:
         return f"${float(x):.2f}"
     except Exception:
         return "$0.00"
+
+
+def require_manager_password(parent, title="Manager authorization", prompt="Enter the manager password:") -> bool:
+    password = simpledialog.askstring(title, prompt, show="*", parent=parent.winfo_toplevel())
+    if password is None:
+        return False
+    if verify_mode_admin_password(password):
+        return True
+    messagebox.showerror(title, "Wrong password.", parent=parent.winfo_toplevel())
+    return False
 
 
 def gift_receipt_item_name(value) -> str:
@@ -1737,6 +1748,15 @@ class MaskPOS(tk.Tk):
                 if text_lbl: text_lbl.configure(bg=UI.SIDEBAR, fg="#e5e7eb")
 
     def show_page(self, page_name: str):
+        if page_name in {"AnalyticsPage", "InventoryToolsPage"}:
+            label = "Analytics" if page_name == "AnalyticsPage" else "Inventory Tools"
+            if not require_manager_password(
+                self,
+                title=f"Protected {label}",
+                prompt=f"Enter the manager password to open {label}:",
+            ):
+                return
+
         # Hard lock: Cash Register requires an open shift
         if page_name == "CashierPage":
             try:
@@ -7614,6 +7634,11 @@ class ProductsPage(tk.Frame):
         self.selected_detail_lbl.grid(row=5, column=0, columnspan=8, sticky="ew", pady=(12, 0))
 
     def open_reorder_suggestions(self):
+        if not require_manager_password(
+            self, "Protected cost information",
+            "Enter the manager password to view reorder costs:",
+        ):
+            return
         win = tk.Toplevel(self)
         win.title("Reorder Suggestions")
         win.geometry("900x560")
@@ -7751,16 +7776,19 @@ class ProductsPage(tk.Frame):
         self.edit_brand.delete(0, tk.END)
         self.edit_brand.insert(0, brand)
 
-        cost = float(row_get(product, "cost_price", 0.0) or 0.0)
         supplier = str(row_get(product, "supplier", "") or "").strip() or "Not set"
-        margin = float(vals[1] or 0.0) - cost
         self.selected_detail_lbl.config(
-            text=f"Cost: {money(cost)}   |   Supplier: {supplier}   |   Unit margin: {money(margin)}"
+            text=f"Cost and margin are password protected.   |   Supplier: {supplier}"
         )
 
     def open_product_details(self):
         if not self.selected_product_id:
             messagebox.showinfo("Select", "Select a product first.")
+            return
+        if not require_manager_password(
+            self, "Protected cost information",
+            "Enter the manager password to view or change this item's cost:",
+        ):
             return
         product = getattr(self, "_product_rows_by_id", {}).get(self.selected_product_id, {})
         win = tk.Toplevel(self)
@@ -8372,11 +8400,9 @@ class BarcodesPage(tk.Frame):
             self.selected_product_id = int(sel[0])
             vals = self.tree.item(sel[0], "values")
             product = getattr(self, "_product_rows_by_id", {}).get(self.selected_product_id, {})
-            cost = float(row_get(product, "cost_price", 0.0) or 0.0)
             supplier = str(row_get(product, "supplier", "") or "").strip() or "Not set"
-            margin = float(vals[1] or 0.0) - cost
             self.selected_detail_lbl.config(
-                text=f"Cost: {money(cost)}   |   Supplier: {supplier}   |   Unit margin: {money(margin)}"
+                text=f"Cost and margin are password protected.   |   Supplier: {supplier}"
             )
         except Exception:
             pass
@@ -8385,6 +8411,11 @@ class BarcodesPage(tk.Frame):
         sel = self.tree.selection()
         if not sel:
             messagebox.showinfo("Select", "Select a product first.")
+            return
+        if not require_manager_password(
+            self, "Protected cost information",
+            "Enter the manager password to view or change this item's cost:",
+        ):
             return
         self.selected_product_id = int(sel[0])
         product = getattr(self, "_product_rows_by_id", {}).get(self.selected_product_id, {})
@@ -15249,6 +15280,55 @@ class SettingsPage(tk.Frame):
 
         body = Card(content, padx=18, pady=18)
         body.pack(fill="both", expand=True, pady=(14, 0))
+
+        # -------- Manager Password --------
+        tk.Label(body.inner, text="Manager Password", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        tk.Label(
+            body.inner,
+            text="Protects Analytics, cost information, Inventory Tools, and other manager approvals. The initial password is 12345.",
+            font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED,
+        ).pack(anchor="w", pady=(2, 8))
+
+        password_grid = tk.Frame(body.inner, bg=UI.CARD)
+        password_grid.pack(fill="x", anchor="w")
+        password_grid.grid_columnconfigure(1, weight=1, minsize=220)
+        old_password_var = tk.StringVar()
+        new_password_var = tk.StringVar()
+        confirm_password_var = tk.StringVar()
+        for row_num, (label, variable) in enumerate((
+            ("Current password", old_password_var),
+            ("New password", new_password_var),
+            ("Confirm new password", confirm_password_var),
+        )):
+            tk.Label(password_grid, text=label, bg=UI.CARD, fg="#334155", width=20, anchor="w").grid(
+                row=row_num, column=0, sticky="w", pady=3,
+            )
+            ttk.Entry(password_grid, textvariable=variable, show="*", width=28).grid(
+                row=row_num, column=1, sticky="w", pady=3,
+            )
+
+        def _change_manager_password():
+            new_password = new_password_var.get()
+            if new_password != confirm_password_var.get():
+                messagebox.showerror("Manager Password", "The new passwords do not match.")
+                return
+            try:
+                ok, message = change_mode_admin_password(old_password_var.get(), new_password)
+            except Exception as exc:
+                messagebox.showerror("Manager Password", f"Could not change the password.\n{exc}")
+                return
+            if not ok:
+                messagebox.showerror("Manager Password", message)
+                return
+            old_password_var.set("")
+            new_password_var.set("")
+            confirm_password_var.set("")
+            messagebox.showinfo("Manager Password", message)
+
+        ttk.Button(body.inner, text="Change Manager Password", command=_change_manager_password).pack(
+            anchor="w", pady=(6, 0),
+        )
+        tk.Frame(body.inner, height=1, bg=UI.BORDER).pack(fill="x", pady=(18, 18))
 
         # -------- Connection --------
         cfg = get_backend_config()

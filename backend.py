@@ -13,7 +13,10 @@ This module exposes the SAME function names as pos_logic.py so app.py can stay m
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import os
+import secrets
 import subprocess
 import re
 import shutil
@@ -69,8 +72,10 @@ BASE_URL = ""          # http://IP:PORT
 _SERVER_PROC = None    # subprocess.Popen for host mode
 _SERVER_THREAD = None  # threading.Thread for host mode when frozen
 
-# Simple guard for modes that can write to the shared/cloud data.
-MODE_ADMIN_PASSWORD = os.environ.get("MASKPOS_ADMIN_PASSWORD", "1234")
+# First-run password for manager-only screens. Once changed in Settings, only a
+# salted hash is kept in pos_config.json (never the password itself).
+DEFAULT_MANAGER_PASSWORD = os.environ.get("MASKPOS_ADMIN_PASSWORD", "12345")
+MANAGER_PASSWORD_ROUNDS = 240_000
 
 # Connection monitoring (JOIN/connect mode)
 _CONNECTED = True
@@ -114,7 +119,20 @@ def supabase_emergency_enabled() -> bool:
 
 
 def verify_mode_admin_password(password: str) -> bool:
-    return str(password or "") == MODE_ADMIN_PASSWORD
+    password = str(password or "")
+    cfg = _load_config()
+    salt_hex = str(cfg.get("manager_password_salt") or "").strip()
+    expected_hex = str(cfg.get("manager_password_hash") or "").strip()
+    if salt_hex and expected_hex:
+        try:
+            actual = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex),
+                MANAGER_PASSWORD_ROUNDS,
+            ).hex()
+            return hmac.compare_digest(actual, expected_hex)
+        except (TypeError, ValueError):
+            return False
+    return hmac.compare_digest(password, DEFAULT_MANAGER_PASSWORD)
 
 
 def _set_connected(v: bool) -> None:
@@ -443,6 +461,26 @@ def _save_config(cfg: dict) -> None:
         except Exception:
             pass
         raise
+
+
+def change_mode_admin_password(old_password: str, new_password: str) -> tuple[bool, str]:
+    """Change the local manager password after verifying the current one."""
+    if not verify_mode_admin_password(old_password):
+        return False, "The current password is incorrect."
+    new_password = str(new_password or "")
+    if len(new_password) < 4:
+        return False, "The new password must be at least 4 characters."
+
+    salt = secrets.token_bytes(16)
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256", new_password.encode("utf-8"), salt, MANAGER_PASSWORD_ROUNDS,
+    ).hex()
+    cfg = _load_config()
+    cfg["manager_password_salt"] = salt.hex()
+    cfg["manager_password_hash"] = password_hash
+    cfg.pop("manager_password", None)
+    _save_config(cfg)
+    return True, "Manager password changed."
 
 
 def get_ai_assistant_config() -> dict:
