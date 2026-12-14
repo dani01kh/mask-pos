@@ -7,15 +7,27 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+import pos_storage
+import pos_security as security
 
 
-def _runtime_cloud_config() -> dict:
+def _sync_connect(database, *args, **kwargs):
+    if (Path(database).resolve().parent / ".restore_pending.json").exists():
+        raise RuntimeError("Database restoration is pending")
+    return sqlite3.connect(database, *args, **kwargs)
+
+
+def _runtime_cloud_config(base_dir: Path | None = None) -> dict:
     paths = []
     configured = os.environ.get("MASKPOS_CLOUD_CONFIG", "").strip()
     if configured:
         paths.append(Path(configured))
+    if base_dir is not None:
+        paths.append(Path(base_dir) / "cloudflare_pos_config.json")
+    if os.environ.get("MASKPOS_DATA_DIR"):
+        paths.append(Path(os.environ["MASKPOS_DATA_DIR"]) / "cloudflare_pos_config.json")
     try:
         if getattr(sys, "frozen", False):
             paths.append(Path(sys.executable).resolve().parent / "cloudflare_pos_config.json")
@@ -25,7 +37,7 @@ def _runtime_cloud_config() -> dict:
     for path in paths:
         try:
             if path.exists():
-                data = json.loads(path.read_text(encoding="utf-8") or "{}")
+                data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
                 if isinstance(data, dict):
                     return data
         except Exception:
@@ -52,18 +64,22 @@ _WAKE_SYNC = threading.Event()
 _PRINT_WORKER_ENABLED = False
 _AUTHORITATIVE_HOST = False
 _LAST_PRINT_POLL_AT = 0.0
+_PROTOCOL_VERIFIED_URLS = set()
 PRINT_POLL_INTERVAL_SECONDS = 10
 _LAST_STATUS = {
     "last_upload_at": "",
     "last_download_at": "",
     "last_error": "",
+    "initializing": False,
 }
 _PROTECT_EXISTING_PENDING = False
 _STARTUP_PROTECT_DONE = False
 _CLOUD_WRITE_PAUSED_REASON = ""
 _CLOUD_WRITE_PAUSED_AT = 0.0
 _LAST_FULL_PULL_AT = 0.0
-FULL_PULL_INTERVAL_SECONDS = max(60, int(os.environ.get("MASKPOS_FULL_PULL_INTERVAL_SECONDS", "90") or 90))
+# Event polling keeps normal changes current. A less frequent reconciliation avoids
+# repeatedly downloading every hosted transaction and consuming free-tier reads.
+FULL_PULL_INTERVAL_SECONDS = max(60, int(os.environ.get("MASKPOS_FULL_PULL_INTERVAL_SECONDS", "900") or 900))
 UPLOAD_RETRY_DELAY_SECONDS = max(5, int(os.environ.get("MASKPOS_UPLOAD_RETRY_DELAY_SECONDS", "30") or 30))
 REMOTE_CURSOR_TS_KEY = "remote_event_inserted_at"
 REMOTE_CURSOR_ID_KEY = "remote_event_id"
@@ -73,12 +89,19 @@ def cloud_configured() -> bool:
     return bool(SUPABASE_REST_URL.startswith("https://") and SUPABASE_KEY)
 
 
+def reload_configuration(base_dir: Path) -> None:
+    global SUPABASE_REST_URL, SUPABASE_KEY
+    config = _runtime_cloud_config(base_dir)
+    SUPABASE_REST_URL = os.environ.get("MASKPOS_CLOUD_REST_URL", str(config.get("rest_url") or "")).strip()
+    SUPABASE_KEY = os.environ.get("MASKPOS_CLOUD_API_TOKEN", str(config.get("api_token") or "")).strip()
+
+
 def _now_iso() -> str:
-    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _iso_after(seconds: int | float) -> str:
-    return datetime.utcfromtimestamp(time.time() + max(0, float(seconds or 0))).replace(microsecond=0).isoformat() + "Z"
+    return datetime.fromtimestamp(time.time() + max(0, float(seconds or 0)), timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _device_id(base_dir: Path) -> str:
@@ -100,7 +123,7 @@ def _device_id(base_dir: Path) -> str:
 
 
 def init_sync(db_path: Path) -> None:
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS cloud_sync_events (
@@ -166,7 +189,7 @@ def init_sync(db_path: Path) -> None:
 
 
 def _sync_state_values(db_path: Path, keys: tuple[str, ...]) -> dict[str, str]:
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
         placeholders = ", ".join(["?"] * len(keys))
         rows = conn.execute(
@@ -181,7 +204,7 @@ def _sync_state_values(db_path: Path, keys: tuple[str, ...]) -> dict[str, str]:
 def _set_sync_state_values(db_path: Path, values: dict[str, str]) -> None:
     if not values:
         return
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
         conn.executemany(
             "INSERT OR REPLACE INTO cloud_sync_state (state_key, state_value) VALUES (?, ?)",
@@ -206,37 +229,79 @@ def _set_remote_event_cursor(db_path: Path, inserted_at: str, event_id: str) -> 
     })
 
 
+def enqueue_in_transaction(conn, *, device_id: str, event_type: str, entity_type: str, entity_id=None, payload=None) -> str:
+    """Persist an outgoing event on the caller's transaction; errors must abort it."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS cloud_sync_events (
+        event_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, event_type TEXT NOT NULL,
+        entity_type TEXT NOT NULL, entity_id TEXT, payload TEXT NOT NULL, created_at TEXT NOT NULL,
+        synced_at TEXT, last_error TEXT, trusted_upload INTEGER NOT NULL DEFAULT 0, retry_after TEXT
+    )""")
+    if entity_type == "sale" and event_type == "create":
+        existing = conn.execute("""SELECT event_id FROM cloud_sync_events
+            WHERE device_id=? AND entity_type='sale' AND event_type='create' AND entity_id=? LIMIT 1""",
+            (device_id, str(entity_id))).fetchone()
+        if existing:
+            return str(existing[0])
+    event_id = str(uuid.uuid4())
+    body = json.dumps(payload or {}, ensure_ascii=False, default=str, allow_nan=False)
+    conn.execute("""INSERT INTO cloud_sync_events
+        (event_id, device_id, event_type, entity_type, entity_id, payload, created_at, trusted_upload)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)""", (
+        event_id, device_id, event_type, entity_type, "" if entity_id is None else str(entity_id),
+        body, _now_iso(),
+    ))
+    pos_storage.audit_event(conn, event_id, event_type, entity_type, entity_id, body)
+    return event_id
+
+
+def enqueue_customer_snapshot(conn, base_dir: Path, customer_id) -> None:
+    """Queue a versioned customer/reward snapshot with the business transaction."""
+    conn.row_factory = sqlite3.Row
+    customer = conn.execute("SELECT * FROM customers WHERE id=?", (int(customer_id),)).fetchone()
+    if customer is None:
+        raise ValueError("Customer not found")
+    conn.execute("UPDATE customer_loyalty_benefits SET benefit_uid=lower(hex(randomblob(16))) WHERE customer_id=? AND (benefit_uid IS NULL OR benefit_uid='')", (int(customer_id),))
+    conn.execute("UPDATE customer_points_ledger SET ledger_uid=lower(hex(randomblob(16))) WHERE customer_id=? AND (ledger_uid IS NULL OR ledger_uid='')", (int(customer_id),))
+    expected = int(customer["sync_revision"] or 0)
+    conn.execute("UPDATE customers SET sync_revision=sync_revision+1 WHERE id=?", (int(customer_id),))
+    snapshot = dict(conn.execute("SELECT * FROM customers WHERE id=?", (int(customer_id),)).fetchone())
+    benefits = [dict(row) for row in conn.execute("SELECT b.*, s.sale_uid AS source_sale_uid FROM customer_loyalty_benefits b LEFT JOIN sales s ON s.id=b.source_sale_id WHERE b.customer_id=?", (int(customer_id),))]
+    ledger = [dict(row) for row in conn.execute("SELECT l.*, s.sale_uid FROM customer_points_ledger l LEFT JOIN sales s ON s.id=l.sale_id WHERE l.customer_id=?", (int(customer_id),))]
+    enqueue_in_transaction(conn, device_id=_device_id(base_dir), event_type="update", entity_type="customer",
+                           entity_id=snapshot["phone_e164"], payload={"customer": snapshot, "benefits": benefits, "ledger": ledger, "expected_revision": expected})
+
+
 def enqueue_event(base_dir: Path, event_type: str, entity_type: str, entity_id=None, payload=None) -> None:
     db_path = base_dir / "pos.db"
     if not db_path.exists():
         return
 
+    active = pos_storage.current_connection()
+    if active is not None:
+        try:
+            enqueue_in_transaction(active, device_id=_device_id(base_dir), event_type=event_type,
+                entity_type=entity_type, entity_id=entity_id, payload=payload)
+            _WAKE_SYNC.set()
+            return
+        except Exception:
+            pos_storage.mark_failed()
+            raise
+
     try:
         init_sync(db_path)
-        event_id = str(uuid.uuid4())
         device_id = _device_id(base_dir)
-        body = json.dumps(payload or {}, ensure_ascii=False, default=str)
-        conn = sqlite3.connect(str(db_path), timeout=30)
+        conn = _sync_connect(str(db_path), timeout=30)
         try:
-            conn.execute("""
-                INSERT INTO cloud_sync_events
-                    (event_id, device_id, event_type, entity_type, entity_id, payload, created_at, trusted_upload)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 1)
-            """, (
-                event_id,
-                device_id,
-                str(event_type or ""),
-                str(entity_type or ""),
-                "" if entity_id is None else str(entity_id),
-                body,
-                _now_iso(),
-            ))
+            conn.execute("BEGIN IMMEDIATE")
+            enqueue_in_transaction(conn, device_id=device_id, event_type=str(event_type or ""),
+                entity_type=str(entity_type or ""), entity_id=entity_id, payload=payload)
             conn.commit()
         finally:
             conn.close()
         _WAKE_SYNC.set()
-    except Exception:
-        pass
+    except Exception as exc:
+        _LAST_STATUS["last_error"] = f"Could not queue {entity_type} {entity_id}: {exc}"
+        raise
 
 
 def seed_local_reference_events(base_dir: Path) -> int:
@@ -245,7 +310,7 @@ def seed_local_reference_events(base_dir: Path) -> int:
     if not db_path.exists():
         return 0
     init_sync(db_path)
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute(
@@ -275,15 +340,16 @@ def seed_local_reference_events(base_dir: Path) -> int:
 
 
 def _pending_events(db_path: Path, limit: int = 50) -> list[dict]:
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute("""
             SELECT *
             FROM cloud_sync_events
             WHERE synced_at IS NULL
+              AND coalesce(trusted_upload, 0) = 1
               AND (retry_after IS NULL OR retry_after = '' OR retry_after <= ?)
-            ORDER BY created_at ASC
+            ORDER BY created_at ASC, rowid ASC
             LIMIT ?
         """, (_now_iso(), int(limit))).fetchall()
         out = []
@@ -311,7 +377,7 @@ def _pending_events(db_path: Path, limit: int = 50) -> list[dict]:
 def _mark_synced(db_path: Path, event_ids: list[str]) -> None:
     if not event_ids:
         return
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
         conn.executemany(
             "UPDATE cloud_sync_events SET synced_at = ?, last_error = NULL, retry_after = NULL WHERE event_id = ?",
@@ -327,7 +393,7 @@ def _mark_error(db_path: Path, event_ids: list[str], error: str, retry_delay_sec
     if not event_ids:
         return
     retry_after = _iso_after(UPLOAD_RETRY_DELAY_SECONDS if retry_delay_seconds is None else retry_delay_seconds)
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
         conn.executemany(
             "UPDATE cloud_sync_events SET synced_at = NULL, last_error = ?, retry_after = ? WHERE event_id = ?",
@@ -382,7 +448,7 @@ def quarantine_existing_pending(base_dir: Path, reason: str = "") -> int:
         return 0
     init_sync(db_path)
     msg = (reason or "Blocked old local pending event before cloud baseline").strip()
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
         rows = conn.execute("""
             SELECT event_id
@@ -403,6 +469,18 @@ def quarantine_existing_pending(base_dir: Path, reason: str = "") -> int:
         conn.close()
 
 
+def _ensure_cloud_protocol():
+    if SUPABASE_REST_URL in _PROTOCOL_VERIFIED_URLS:
+        return
+    from urllib.parse import urlsplit
+    import requests
+    parsed = urlsplit(SUPABASE_REST_URL)
+    response = requests.get(f"{parsed.scheme}://{parsed.netloc}/health", headers=_supabase_headers(), timeout=8)
+    if not response.ok or int(response.json().get("sync_protocol") or 0) < 2:
+        raise RuntimeError("The Cloudflare API needs the protocol 2 update before this register can upload safely. Local changes remain queued.")
+    _PROTOCOL_VERIFIED_URLS.add(SUPABASE_REST_URL)
+
+
 def upload_pending(base_dir: Path, batch_size: int = 50) -> int:
     if _cloud_writes_paused():
         return 0
@@ -416,6 +494,7 @@ def upload_pending(base_dir: Path, batch_size: int = 50) -> int:
 
     ids = [e["event_id"] for e in events]
     try:
+        _ensure_cloud_protocol()
         import requests
         url = _cloud_table_url(SYNC_TABLE)
         headers = {
@@ -710,7 +789,7 @@ def seed_cloud_products_if_empty(base_dir: Path) -> int:
     db_path = base_dir / "pos.db"
     if not db_path.exists() or not _cloud_products_empty():
         return 0
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute("SELECT * FROM products WHERE barcode IS NOT NULL AND barcode <> ''").fetchall()
@@ -759,7 +838,7 @@ def fetch_cloud_products(limit: int | None = None) -> list[dict]:
     from newly prepared cloud-mode caches.  Reuse the paginated table reader
     so every product is downloaded in stable barcode order.
     """
-    rows = _fetch_cloud_table(PRODUCT_TABLE, order="barcode.asc", page_size=1000, max_pages=100)
+    rows = _fetch_cloud_table(PRODUCT_TABLE, order="barcode.asc", page_size=1000)
     if limit is None:
         return rows
     try:
@@ -769,30 +848,44 @@ def fetch_cloud_products(limit: int | None = None) -> list[dict]:
     return rows[:cap]
 
 
-def _fetch_cloud_table(table: str, order: str = "id.asc", page_size: int = 1000, max_pages: int = 20) -> list[dict]:
+def _fetch_cloud_table(table: str, order: str = "id.asc", page_size: int = 1000, max_pages: int | None = None) -> list[dict]:
+    """Read a complete table using a unique cursor; never return a partial snapshot."""
     import requests
+    if order not in {"id.asc", "barcode.asc"}:
+        raise ValueError("Cloud table downloads require a unique ascending order")
+    column = order.split(".")[0]
+    page_size = max(1, min(1000, int(page_size)))
     out: list[dict] = []
-    for page in range(max_pages):
+    cursor = None
+    page = 0
+    while True:
+        if max_pages is not None and page >= max_pages:
+            raise RuntimeError(f"{table} download exceeded its safety limit; local data was not replaced")
+        params = {"select": "*", "order": order, "limit": page_size}
+        if cursor is not None:
+            params[column] = f"gt.{cursor}"
         resp = requests.get(
             _cloud_table_url(table),
             headers=_supabase_headers(),
-            params={
-                "select": "*",
-                "order": order,
-                "limit": int(page_size),
-                "offset": int(page * page_size),
-            },
+            params=params,
             timeout=15,
         )
         if not (200 <= resp.status_code < 300):
             raise RuntimeError(f"{table} fetch {resp.status_code}: {resp.text[:300]}")
-        rows = resp.json() or []
-        if not isinstance(rows, list):
-            return out
-        out.extend([r for r in rows if isinstance(r, dict)])
+        rows = resp.json()
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or row.get(column) is None for row in rows):
+            raise RuntimeError(f"{table} returned an invalid page; local data was not replaced")
+        previous = cursor
+        for row in rows:
+            value = int(row[column]) if column == "id" else str(row[column])
+            if previous is not None and value <= previous:
+                raise RuntimeError(f"{table} returned a non-advancing cursor; local data was not replaced")
+            previous = value
+        out.extend(rows)
         if len(rows) < page_size:
-            break
-    return out
+            return out
+        cursor = previous
+        page += 1
 
 
 def _local_columns(conn: sqlite3.Connection, table: str) -> list[str]:
@@ -891,7 +984,10 @@ def _normalize_sales_rows(rows: list[dict]) -> tuple[list[dict], set[str]]:
     by_key: dict[tuple, dict] = {}
     for row in clean:
         local_id = str(row.get("cloud_local_id") or "").strip()
-        if local_id:
+        sale_uid = str(row.get("sale_uid") or "").strip()
+        if sale_uid:
+            key = ("uid", sale_uid)
+        elif local_id:
             try:
                 amt = float(row.get("total_amount") if row.get("total_amount") is not None else row.get("total_sales") or 0.0)
                 amt_str = f"{amt:.2f}"
@@ -902,6 +998,7 @@ def _normalize_sales_rows(rows: list[dict]) -> tuple[list[dict], set[str]]:
                 created_at_normalized = created_at_normalized[:19]
             key = (
                 "local",
+                str(row.get("cloud_device_id") or ""),
                 local_id,
                 created_at_normalized,
                 str(row.get("receipt_code") or "").strip(),
@@ -917,13 +1014,42 @@ def _normalize_sales_rows(rows: list[dict]) -> tuple[list[dict], set[str]]:
     return out, kept_ids
 
 
+def _has_pending_local_changes(db_path: Path) -> bool:
+    if not db_path.exists():
+        return False
+    conn = _sync_connect(str(db_path), timeout=5)
+    try:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_sync_events'").fetchone()
+        if not exists:
+            return False
+        return conn.execute("SELECT 1 FROM cloud_sync_events WHERE synced_at IS NULL AND coalesce(trusted_upload,0)=1 LIMIT 1").fetchone() is not None
+    finally:
+        conn.close()
+
+
+def _require_uploaded_changes(base_dir: Path) -> None:
+    if _has_pending_local_changes(base_dir / "pos.db"):
+        raise RuntimeError("Local changes are waiting to upload. Cloud refresh was postponed to preserve them.")
+
+
+def _assert_connection_uploaded(conn) -> None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_sync_events'").fetchone():
+        if conn.execute("SELECT 1 FROM cloud_sync_events WHERE synced_at IS NULL AND coalesce(trusted_upload,0)=1 LIMIT 1").fetchone():
+            raise RuntimeError("Local changes arrived during cloud refresh. The refresh was cancelled to preserve them.")
+
+
 def download_core_tables_from_cloud(base_dir: Path) -> int:
     """Replace the local cloud-cache transaction tables with hosted state."""
+    if _AUTHORITATIVE_HOST:
+        return 0  # Never replace the authoritative register with a cloud snapshot.
+    _require_uploaded_changes(base_dir)
     db_path = base_dir / "pos.db"
     if not db_path.exists():
         return 0
 
     tables = [
+        ("customers", "id.asc", ["id"], False),
+        ("loyalty_program", "id.asc", ["id"], False),
         ("employees", "id.asc", ["id"], False),
         ("cash_shifts", "id.asc", ["id"], False),
         ("cash_movements", "id.asc", ["id"], True),
@@ -933,8 +1059,12 @@ def download_core_tables_from_cloud(base_dir: Path) -> int:
         ("return_items", "id.asc", ["id"], False),
         ("bons", "id.asc", ["id"], True),
         ("bon_redemptions", "id.asc", ["id"], True),
+        ("customer_loyalty_benefits", "id.asc", ["id"], False),
+        ("customer_points_ledger", "id.asc", ["id"], False),
     ]
     delete_order = [
+        "customer_points_ledger",
+        "customer_loyalty_benefits",
         "bon_redemptions",
         "bons",
         "return_items",
@@ -944,6 +1074,8 @@ def download_core_tables_from_cloud(base_dir: Path) -> int:
         "cash_movements",
         "cash_shifts",
         "employees",
+        "customers",
+        "loyalty_program",
     ]
 
     hosted_rows = []
@@ -966,9 +1098,10 @@ def download_core_tables_from_cloud(base_dir: Path) -> int:
         hosted_rows.append((table, keys, rows))
         fetched_tables.add(table)
     total = 0
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
         conn.execute("BEGIN IMMEDIATE")
+        _assert_connection_uploaded(conn)
         for table in delete_order:
             if table in fetched_tables:
                 conn.execute(f"DELETE FROM {table}")
@@ -976,6 +1109,10 @@ def download_core_tables_from_cloud(base_dir: Path) -> int:
             for row in rows:
                 if _upsert_local_row(conn, table, row, keys):
                     total += 1
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkout_requests'").fetchone():
+            conn.execute("""UPDATE checkout_requests SET sale_id=(
+                SELECT s.id FROM sales s WHERE s.sale_uid=checkout_requests.sale_uid)
+                WHERE EXISTS (SELECT 1 FROM sales s WHERE s.sale_uid=checkout_requests.sale_uid)""")
         conn.commit()
         _LAST_STATUS["last_download_at"] = _now_iso()
         _LAST_STATUS["last_error"] = ""
@@ -995,6 +1132,7 @@ def download_products_from_cloud(base_dir: Path) -> int:
     db_path = base_dir / "pos.db"
     if not db_path.exists():
         return 0
+    _require_uploaded_changes(base_dir)
     count = 0
     for row in fetch_cloud_products():
         if isinstance(row, dict):
@@ -1021,6 +1159,9 @@ def _fetch_remote_events(
     }
     if after_inserted_at:
         if after_event_id:
+            # Bound the index scan as well as the compound cursor condition.
+            # Without this bound SQLite may scan all earlier events on each poll.
+            params["inserted_at"] = f"gte.{after_inserted_at}"
             params["or"] = (
                 f"(inserted_at.gt.{after_inserted_at},"
                 f"and(inserted_at.eq.{after_inserted_at},event_id.gt.{after_event_id}))"
@@ -1058,7 +1199,7 @@ def _latest_remote_event_cursor(base_dir: Path) -> tuple[str, str]:
 
 
 def _applied_event_ids(db_path: Path) -> set[str]:
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
         rows = conn.execute("SELECT event_id FROM cloud_applied_events").fetchall()
         return {str(r[0]) for r in rows if r and r[0]}
@@ -1067,9 +1208,16 @@ def _applied_event_ids(db_path: Path) -> set[str]:
 
 
 def _mark_applied(db_path: Path, event: dict, note: str = "") -> None:
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     try:
-        conn.execute("""
+        _mark_applied_in_transaction(conn, event, note)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _mark_applied_in_transaction(conn, event, note):
+    conn.execute("""
             INSERT OR IGNORE INTO cloud_applied_events
                 (event_id, device_id, event_type, entity_type, entity_id, applied_at, apply_note)
             VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1082,43 +1230,12 @@ def _mark_applied(db_path: Path, event: dict, note: str = "") -> None:
             _now_iso(),
             str(note or "")[:500],
         ))
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def _apply_config_event(base_dir: Path, payload: dict) -> str:
-    path = base_dir / "pos_config.json"
-    try:
-        cfg = json.loads(path.read_text(encoding="utf-8") or "{}") if path.exists() else {}
-    except Exception:
-        cfg = {}
-    if not isinstance(cfg, dict):
-        cfg = {}
-
-    changed = 0
-    for key in (
-        "seasonal_sale_enabled",
-        "seasonal_sales_map",
-        "bundle_offers_enabled",
-        "bundle_offers_map",
-        "spin_wheel_prizes",
-        "return_exchange_days",
-    ):
-        if key in payload:
-            cfg[key] = payload.get(key)
-            changed += 1
-    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-        os.replace(tmp_path, path)
-    except Exception as e:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        return f"config write error: {e}"
-    return f"updated config keys={changed}"
+    allowed = ("seasonal_sale_enabled", "seasonal_sales_map", "bundle_offers_enabled",
+        "bundle_offers_map", "mixed_bundle_offers", "catalog_groups", "spin_wheel_prizes", "return_exchange_days")
+    changes = {key: payload[key] for key in allowed if key in payload}
+    security.update_config(base_dir, changes)
+    return f"updated config keys={len(changes)}"
 
 
 def _download_latest_config_from_cloud(base_dir: Path) -> str:
@@ -1165,7 +1282,7 @@ def _apply_sale_delete_event(db_path: Path, payload: dict) -> str:
         return "skipped sale delete without id"
 
     restore_stock = bool(payload.get("restore_stock", False))
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         cur = conn.cursor()
@@ -1206,28 +1323,36 @@ def _row_by_barcode(cur, barcode: str):
 def _apply_product_event(db_path: Path, event: dict, payload: dict) -> str:
     barcode = str(payload.get("barcode") or "").strip()
     if not barcode:
-        return "skipped product event without barcode"
+        raise ValueError("Product event has no barcode")
 
     event_type = str(event.get("event_type") or "").lower().strip()
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        _assert_connection_uploaded(conn)
+        event_id = str(event.get("event_id") or "")
+        if event_id and conn.execute("SELECT 1 FROM cloud_applied_events WHERE event_id=?", (event_id,)).fetchone():
+            return "already applied"
+        def finish(note):
+            if event_id:
+                _mark_applied_in_transaction(conn, event, note)
+            conn.commit()
+            return note
         cur = conn.cursor()
         row = _row_by_barcode(cur, barcode)
         if event_type == "delete":
             if row:
                 cur.execute("UPDATE products SET is_deleted = 1 WHERE id = ?", (int(row["id"]),))
-                conn.commit()
-                return "deleted product"
-            return "delete skipped missing product"
+                return finish("deleted product")
+            return finish("delete skipped missing product")
 
         if event_type == "adjust_stock" and row and payload.get("stock_qty") in (None, ""):
             cur.execute(
                 "UPDATE products SET stock_qty = MAX(0, stock_qty + ?), is_deleted = 0 WHERE id = ?",
                 (int(payload.get("delta_qty") or 0), int(row["id"])),
             )
-            conn.commit()
-            return "adjusted stock"
+            return finish("adjusted stock")
 
         name = str(payload.get("name") or (row["name"] if row else "Cloud item")).strip() or "Cloud item"
         category = str(payload.get("category") or (row["category"] if row else "") or "").strip()
@@ -1248,18 +1373,17 @@ def _apply_product_event(db_path: Path, event: dict, payload: dict) -> str:
                     low_stock_level = ?, is_deleted = ?, location = ?, cost_price = ?, supplier = ?
                 WHERE id = ?
             """, (name, category, brand, sell_price, stock_qty, low_stock_level, is_deleted, location, cost_price, supplier, int(row["id"])))
-            conn.commit()
-            return "updated product"
+            return finish("updated product")
 
         cur.execute("""
             INSERT INTO products
                 (barcode, name, category, brand, location, sell_price, stock_qty, low_stock_level, cost_price, supplier, is_deleted, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (barcode, name, category, brand, location, sell_price, stock_qty, low_stock_level, cost_price, supplier, is_deleted, _now_iso()))
-        conn.commit()
-        return "created product"
+        return finish("created product")
     finally:
         conn.close()
+
 
 
 def _apply_sale_stock_event(db_path: Path, payload: dict) -> str:
@@ -1268,7 +1392,7 @@ def _apply_sale_stock_event(db_path: Path, payload: dict) -> str:
     if not isinstance(lines, list) or not lines:
         return "skipped sale without lines"
 
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     changed = 0
     try:
@@ -1298,6 +1422,7 @@ def download_and_apply(base_dir: Path, limit: int = 250, full_pull: bool = False
     if not db_path.exists():
         return 0
     init_sync(db_path)
+    _require_uploaded_changes(base_dir)
     if full_pull:
         try:
             download_all_from_cloud(base_dir)
@@ -1306,11 +1431,11 @@ def download_and_apply(base_dir: Path, limit: int = 250, full_pull: bool = False
     device_id = _device_id(base_dir)
     applied = _applied_event_ids(db_path)
     count = 0
-    snapshot_refresh_needed = False
 
     page_size = max(25, min(int(limit or 250), 500))
     cursor_inserted_at, cursor_event_id = _remote_event_cursor(db_path)
     for _page in range(20):
+        snapshot_refreshed = False
         previous_cursor = (cursor_inserted_at, cursor_event_id)
         batch = _fetch_remote_events(
             base_dir,
@@ -1343,12 +1468,14 @@ def download_and_apply(base_dir: Path, limit: int = 250, full_pull: bool = False
                         event_type = str(event.get("event_type") or "").lower().strip()
                         if entity_type == "product":
                             note = _apply_product_event(db_path, event, payload)
-                        elif entity_type in ("employee", "shift", "cash_movement", "sale", "return", "bon"):
+                        elif entity_type in ("employee", "shift", "cash_movement", "sale", "return", "bon", "customer", "loyalty_program"):
                             # D1 applies these events before exposing them to other devices.
                             # Refresh the mirrored tables together so related foreign keys and
                             # return history stay consistent across Host and cloud-cache PCs.
-                            snapshot_refresh_needed = True
-                            note = "queued cloud snapshot refresh"
+                            if not snapshot_refreshed and not _AUTHORITATIVE_HOST:
+                                download_core_tables_from_cloud(base_dir)
+                                snapshot_refreshed = True
+                            note = "authoritative Host retained local transactions" if _AUTHORITATIVE_HOST else "cloud snapshot refreshed"
                         elif entity_type == "config":
                             note = _apply_config_event(base_dir, payload)
                         else:
@@ -1357,8 +1484,8 @@ def download_and_apply(base_dir: Path, limit: int = 250, full_pull: bool = False
                         applied.add(event_id)
                         count += 1
                     except Exception as e:
-                        _mark_applied(db_path, event, f"apply error: {e}")
-                        applied.add(event_id)
+                        _LAST_STATUS["last_error"] = f"Could not apply cloud event {event_id}: {e}"
+                        raise RuntimeError(_LAST_STATUS["last_error"]) from e
 
             if event_inserted_at:
                 cursor_inserted_at = event_inserted_at
@@ -1369,8 +1496,6 @@ def download_and_apply(base_dir: Path, limit: int = 250, full_pull: bool = False
         _set_remote_event_cursor(db_path, cursor_inserted_at, cursor_event_id)
         if len(batch) < page_size:
             break
-    if snapshot_refresh_needed:
-        download_all_from_cloud(base_dir)
     return count
 
 
@@ -1429,12 +1554,13 @@ def status(base_dir: Path, probe: bool = False) -> dict:
         "last_upload_at": _LAST_STATUS.get("last_upload_at", ""),
         "last_download_at": _LAST_STATUS.get("last_download_at", ""),
         "last_error": _LAST_STATUS.get("last_error", ""),
+        "initializing": bool(_LAST_STATUS.get("initializing")),
         "cloud_write_paused": bool(_CLOUD_WRITE_PAUSED_REASON),
         "cloud_write_pause_reason": _CLOUD_WRITE_PAUSED_REASON,
     }
     try:
         init_sync(db_path)
-        conn = sqlite3.connect(str(db_path), timeout=30)
+        conn = _sync_connect(str(db_path), timeout=30)
         try:
             out["pending"] = int(conn.execute("SELECT count(*) FROM cloud_sync_events WHERE synced_at IS NULL").fetchone()[0])
             out["local_events"] = int(conn.execute("SELECT count(*) FROM cloud_sync_events").fetchone()[0])
@@ -1472,6 +1598,7 @@ def prepare_local_from_cloud(base_dir: Path, protect_existing_pending: bool = Tr
     global _STARTUP_PROTECT_DONE, _LAST_FULL_PULL_AT
     db_path = base_dir / "pos.db"
     init_sync(db_path)
+    _ensure_cloud_protocol()
     cursor_inserted_at, cursor_event_id = _latest_remote_event_cursor(base_dir)
     pulled = download_all_from_cloud(base_dir)
     _download_latest_config_from_cloud(base_dir)
@@ -1491,12 +1618,17 @@ def _ensure_startup_protect(base_dir: Path) -> bool:
     global _STARTUP_PROTECT_DONE
     if not _PROTECT_EXISTING_PENDING or _STARTUP_PROTECT_DONE:
         return True
+    if _has_pending_local_changes(base_dir / "pos.db"):
+        return True  # Upload accepted offline changes before taking a baseline.
     try:
+        _LAST_STATUS["initializing"] = True
         prepare_local_from_cloud(base_dir, protect_existing_pending=True)
         return True
     except Exception as e:
         _LAST_STATUS["last_error"] = f"Cloud baseline failed; upload paused: {e}"
         return False
+    finally:
+        _LAST_STATUS["initializing"] = False
 
 
 def _sync_loop(base_dir: Path, interval_seconds: int) -> None:
@@ -1550,7 +1682,7 @@ def backfill_unsynced_events(base_dir: Path) -> int:
         init_sync(db_path)
     except Exception:
         return 0
-    conn = sqlite3.connect(str(db_path), timeout=30)
+    conn = _sync_connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         device_id = _device_id(base_dir)
@@ -1692,6 +1824,15 @@ def backfill_unsynced_events(base_dir: Path) -> int:
             except Exception:
                 pass
 
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='customers'").fetchone() and not conn.execute("SELECT 1 FROM cloud_seed_state WHERE seed_name='customer_loyalty_v1'").fetchone():
+            for customer in conn.execute("SELECT id,phone_e164 FROM customers ORDER BY id").fetchall():
+                if not conn.execute("SELECT 1 FROM cloud_sync_events WHERE entity_type='customer' AND entity_id=? LIMIT 1", (customer["phone_e164"],)).fetchone():
+                    enqueue_customer_snapshot(conn, base_dir, customer["id"])
+                    count += 1
+            program = conn.execute("SELECT * FROM loyalty_program WHERE id=1").fetchone()
+            if program:
+                count += _insert_event("update", "loyalty_program", "1", dict(program))
+            conn.execute("INSERT INTO cloud_seed_state(seed_name,seeded_at) VALUES ('customer_loyalty_v1',?)", (_now_iso(),))
         conn.commit()
     finally:
         conn.close()
@@ -1705,10 +1846,9 @@ def start_background_sync(base_dir: Path, interval_seconds: int = 5, protect_exi
     _PROTECT_EXISTING_PENDING = bool(protect_existing_pending)
     _PRINT_WORKER_ENABLED = bool(host_print_worker)
     _AUTHORITATIVE_HOST = bool(authoritative_host)
+    reload_configuration(base_dir)
     try:
         init_sync(base_dir / "pos.db")
-        if _PROTECT_EXISTING_PENDING and not _STARTUP_PROTECT_DONE:
-            prepare_local_from_cloud(base_dir, protect_existing_pending=True)
     except Exception:
         pass
     if _SYNC_THREAD is not None and _SYNC_THREAD.is_alive():

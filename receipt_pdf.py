@@ -73,6 +73,7 @@ def _payment_label(value) -> str:
         "DEBIT": "Debit Card",
         "EXCHANGE": "Exchange / Store Credit",
         "STORE_CREDIT": "Store Credit",
+        "PARTIAL": "Partial payment",
         "CASH+WHISH": "Cash + Whish",
         "CASH+CARD": "Cash + Credit Card",
         "CASH+CREDIT_CARD": "Cash + Credit Card",
@@ -122,6 +123,9 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     header_lines = 8 + (1 if str(_row_get(sale, "customer_phone", "") or "").strip() else 0)
     item_lines = max(0, len(items)) * 2
     footer_lines = 8 + (2 if str(_row_get(sale, "loyalty_reward_message", "") or "").strip() else 0)
+    partial_payment = str(_row_get(sale, "payment_method", "")).upper() == "PARTIAL"
+    if partial_payment:
+        footer_lines += 2
     barcode_block = 32 * mm
     min_h = 140 * mm
     est_h = (header_lines + item_lines + footer_lines) * line_h + barcode_block + 20 * mm
@@ -251,6 +255,10 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     if credit_amt > 0.009:
         draw_right(f"EXCHANGE CREDIT: -${credit_amt:.2f}", size=11)
     draw_right(f"TOTAL: ${total_due:.2f}", bold=True, size=13)
+    if partial_payment:
+        paid = _note_float(_row_get(sale, "notes", ""), "BALANCE_INITIAL")
+        draw_right(f"FIRST PAYMENT: ${paid:.2f}", size=11)
+        draw_right(f"BALANCE AT SALE: ${max(0, total_due - paid):.2f}", size=11)
     payment_breakdown = _payment_breakdown(sale)
     if len(payment_breakdown) > 1:
         for label, amount in payment_breakdown:

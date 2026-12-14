@@ -28,6 +28,7 @@
   "daily_report_smtp_port": 587,
   "daily_report_smtp_use_tls": true,
   "daily_report_send_time": "05:17",
+  "whatsapp_sender_phone": "",
   "ai_assistant_enabled": false,
   "gemini_model": "gemini-3.1-flash-lite",
   "gemini_api_key": ""

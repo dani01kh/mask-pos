@@ -45,6 +45,7 @@ def _payment_label(value) -> str:
         "DEBIT": "Debit Card",
         "EXCHANGE": "Exchange / Store Credit",
         "STORE_CREDIT": "Store Credit",
+        "PARTIAL": "Partial payment",
         "CASH+WHISH": "Cash + Whish",
         "CASH+CARD": "Cash + Credit Card",
         "CASH+CREDIT_CARD": "Cash + Credit Card",
@@ -173,6 +174,10 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     if credit_amt > 0.009:
         lines.append(f"EXCHANGE CREDIT: -${credit_amt:.2f}")
     lines.append(f"TOTAL: ${sale_total:.2f}")
+    if str(sale.get("payment_method", "")).upper() == "PARTIAL":
+        paid = _note_float(sale.get("notes", ""), "BALANCE_INITIAL")
+        lines.append(f"FIRST PAYMENT: ${paid:.2f}")
+        lines.append(f"BALANCE AT SALE: ${max(0, sale_total - paid):.2f}")
     payment_breakdown = _payment_breakdown(sale)
     if len(payment_breakdown) > 1:
         for label, amount in payment_breakdown:

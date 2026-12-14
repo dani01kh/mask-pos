@@ -1,4 +1,7 @@
+import {CUSTOMER_TABLES, SALE_CUSTOMER_COLUMNS, applyCustomer, applyLoyaltyProgram, attachSaleCustomer} from './customer_sync.js';
+
 const TABLES = {
+  ...CUSTOMER_TABLES,
   pos_sync_events: {
     columns: ["event_id", "device_id", "event_type", "entity_type", "entity_id", "payload", "created_at", "schema_version", "inserted_at"],
     json: ["payload"],
@@ -20,7 +23,7 @@ const TABLES = {
     columns: ["id", "created_at", "shift_id", "movement_type", "amount_usd", "amount_lbp", "lbp_per_usd", "amount_value", "reason", "employee_id", "employee_name", "notes", "cloud_event_id", "cloud_device_id", "cloud_local_id"],
   },
   sales: {
-    columns: ["id", "created_at", "total_amount", "payment_method", "customer_name", "shift_id", "receipt_date", "receipt_seq", "receipt_code", "subtotal", "discount", "discount_total", "tax", "tax_total", "shipping", "net_sales", "total_sales", "cash_paid", "store_credit_used", "is_exchange", "exchange_origin_sale_id", "notes", "is_voided", "voided_at", "void_reason", "voided_by", "cloud_event_id", "cloud_device_id", "cloud_local_id"],
+    columns: ["id", "sale_uid", "created_at", "total_amount", "payment_method", "customer_name", "shift_id", "receipt_date", "receipt_seq", "receipt_code", "subtotal", "discount", "discount_total", "tax", "tax_total", "shipping", "net_sales", "total_sales", "cash_paid", "store_credit_used", "is_exchange", "exchange_origin_sale_id", "notes", "is_voided", "voided_at", "void_reason", "voided_by", "cloud_event_id", "cloud_device_id", "cloud_local_id"],
   },
   sale_items: {
     columns: ["id", "sale_id", "product_id", "name", "price", "qty", "line_total", "gross_line_total", "discount_allocated", "original_unit_price", "line_discount", "product_barcode", "product_category", "cost_price", "supplier", "product_brand", "product_location", "cloud_event_id", "cloud_sale_event_id", "cloud_device_id", "cloud_local_id"],
@@ -38,6 +41,8 @@ const TABLES = {
     columns: ["id", "bon_id", "sale_id", "created_at", "amount", "shift_id", "notes", "cloud_event_id", "cloud_bon_event_id", "cloud_device_id", "cloud_local_id"],
   },
 };
+
+TABLES.sales.columns.push(...SALE_CUSTOMER_COLUMNS);
 
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -224,6 +229,20 @@ async function mappedId(db, table, deviceId, localId) {
   return row ? row.id : null;
 }
 
+async function saleIdFor(db, event, localId, snapshot = {}) {
+  if (snapshot.sale_uid) {
+    const sale = await db.prepare("SELECT id FROM sales WHERE sale_uid=?").bind(text(snapshot.sale_uid)).first();
+    if (sale) return sale.id;
+    const legacy = await db.prepare("SELECT id FROM sales WHERE cloud_device_id=? AND cloud_local_id=? AND sale_uid IS NULL AND created_at=? AND receipt_code=?").bind(event.device_id, text(localId), text(snapshot.created_at), text(snapshot.receipt_code)).first();
+    return legacy ? legacy.id : null;
+  }
+  if (snapshot.cloud_device_id && snapshot.cloud_local_id) {
+    const id = await mappedId(db, "sales", snapshot.cloud_device_id, snapshot.cloud_local_id);
+    if (id) return id;
+  }
+  return mappedId(db, "sales", event.device_id, localId);
+}
+
 async function productIdForLine(db, event, line) {
   if (!line || typeof line !== "object") return null;
   if (line.barcode) {
@@ -233,8 +252,6 @@ async function productIdForLine(db, event, line) {
   if (line.product_id !== null && line.product_id !== undefined && line.product_id !== "") {
     const mapped = await mappedId(db, "products", event.device_id, line.product_id);
     if (mapped) return mapped;
-    const byId = await db.prepare("SELECT id FROM products WHERE id = ? LIMIT 1").bind(integer(line.product_id)).first();
-    if (byId) return byId.id;
   }
   return null;
 }
@@ -268,7 +285,7 @@ async function applyShift(db, event, payload) {
   const localId = text(event.entity_id || payload.shift_id || payload.id);
   if (!localId) return;
   const existing = await mappedId(db, "cash_shifts", event.device_id, localId);
-  const employeeId = nullable(payload.employee_id);
+  const employeeId = await mappedId(db, "employees", event.device_id, payload.employee_id);
   if (!existing) {
     await db.prepare(`
       INSERT INTO cash_shifts (
@@ -312,8 +329,8 @@ async function applyCashMovement(db, event, payload) {
   const existing = await db.prepare("SELECT id FROM cash_movements WHERE cloud_device_id = ? AND cloud_local_id = ? LIMIT 1")
     .bind(event.device_id, localId).first();
   if (existing) return;
-  const shiftId = await mappedId(db, "cash_shifts", event.device_id, raw.shift_id) || nullable(raw.shift_id);
-  const employeeId = await mappedId(db, "employees", event.device_id, raw.employee_id) || nullable(raw.employee_id);
+  const shiftId = await mappedId(db, "cash_shifts", event.device_id, raw.shift_id);
+  const employeeId = await mappedId(db, "employees", event.device_id, raw.employee_id);
   await db.prepare(`
     INSERT INTO cash_movements (
       created_at, shift_id, movement_type, amount_usd, amount_lbp, lbp_per_usd,
@@ -331,9 +348,8 @@ async function applyCashMovement(db, event, payload) {
 async function deleteSale(db, event, payload) {
   const snapshot = payload.sale && typeof payload.sale === "object" ? payload.sale : {};
   const localId = text(event.entity_id || payload.sale_id || snapshot.id);
-  let saleId = await mappedId(db, "sales", event.device_id, localId);
-  if (!saleId) saleId = integer(payload.sale_id || snapshot.id || event.entity_id, 0);
-  if (!saleId) return;
+  const saleId = await saleIdFor(db, event, localId, snapshot);
+  if (!saleId) throw new Error("Original sale is not synchronized; deletion was not applied");
   if (payload.restore_stock) {
     const items = await db.prepare(`
       SELECT
@@ -361,13 +377,12 @@ async function applySale(db, event, payload) {
   if (event.event_type === "update_payment") {
     const localId = text(event.entity_id || payload.sale_id);
     const snapshot = payload.sale && typeof payload.sale === "object" ? payload.sale : {};
-    let sale = await db.prepare(
-      "SELECT id FROM sales WHERE cloud_device_id = ? AND cloud_local_id = ? LIMIT 1"
-    ).bind(event.device_id, localId).first();
-    if (!sale && snapshot.receipt_date && snapshot.receipt_code) {
+    const resolved = await saleIdFor(db, event, localId, snapshot);
+    let sale = resolved ? {id: resolved} : null;
+    if (!sale && snapshot.sale_uid) {
       sale = await db.prepare(
-        "SELECT id FROM sales WHERE receipt_date = ? AND receipt_code = ? LIMIT 1"
-      ).bind(text(snapshot.receipt_date), text(snapshot.receipt_code)).first();
+        "SELECT id FROM sales WHERE sale_uid = ? LIMIT 1"
+      ).bind(text(snapshot.sale_uid)).first();
     }
     if (sale) {
       await db.prepare(
@@ -379,13 +394,14 @@ async function applySale(db, event, payload) {
         sale.id,
       ).run();
     }
+    if (!sale) throw new Error("Original sale is not synchronized; payment change was not applied");
     return;
   }
   if (event.event_type === "void") {
     const localId = text(event.entity_id || payload.sale_id);
-    const sale = await db.prepare(
-      "SELECT id, is_voided FROM sales WHERE cloud_device_id = ? AND cloud_local_id = ? LIMIT 1"
-    ).bind(event.device_id, localId).first();
+    const resolved = await saleIdFor(db, event, localId, payload.sale || {});
+    const sale = resolved ? await db.prepare("SELECT id,is_voided FROM sales WHERE id=?").bind(resolved).first() : null;
+    if (!sale) throw new Error("Original sale is not synchronized; void was not applied");
     if (sale && !integer(sale.is_voided)) {
       if (payload.restore_stock) {
         const items = await db.prepare("SELECT product_id, qty FROM sale_items WHERE sale_id = ?").bind(sale.id).all();
@@ -400,19 +416,24 @@ async function applySale(db, event, payload) {
   if (event.event_type !== "create") return;
   const s = payload.sale && typeof payload.sale === "object" ? payload.sale : {};
   let existing = await db.prepare("SELECT id FROM sales WHERE cloud_event_id = ? LIMIT 1").bind(event.event_id).first();
+  if (!existing && s.sale_uid) {
+    existing = await db.prepare("SELECT id FROM sales WHERE sale_uid=? LIMIT 1").bind(text(s.sale_uid)).first();
+  }
   if (!existing && event.device_id && text(event.entity_id || payload.sale_id)) {
-    existing = await db.prepare("SELECT id FROM sales WHERE cloud_device_id = ? AND cloud_local_id = ? LIMIT 1")
-      .bind(event.device_id, text(event.entity_id || payload.sale_id)).first();
+    if (s.sale_uid) {
+      existing = await db.prepare("SELECT id FROM sales WHERE cloud_device_id=? AND cloud_local_id=? AND sale_uid IS NULL AND created_at=? AND receipt_code=? AND total_amount=? LIMIT 1")
+        .bind(event.device_id, text(event.entity_id || payload.sale_id), text(s.created_at), text(s.receipt_code), num(s.total_amount ?? s.total_sales)).first();
+    } else {
+      existing = await db.prepare("SELECT id FROM sales WHERE cloud_device_id = ? AND cloud_local_id = ? LIMIT 1")
+        .bind(event.device_id, text(event.entity_id || payload.sale_id)).first();
+    }
   }
-  // A host may receive a new device id after a reinstall/database recovery. In
-  // that case backfill events have new IDs even though the receipt already
-  // exists. Receipt numbers are date-scoped, so this is the stable sale key.
-  if (!existing && s.receipt_date && s.receipt_code) {
-    existing = await db.prepare(
-      "SELECT id FROM sales WHERE receipt_date = ? AND receipt_code = ? LIMIT 1"
-    ).bind(text(s.receipt_date), text(s.receipt_code)).first();
+  // Receipt numbers can collide across registers. Only the persisted sale UID
+  // identifies the same sale after a device reinstall or database recovery.
+  if (existing) {
+    if (s.sale_uid) await db.prepare("UPDATE sales SET sale_uid = COALESCE(sale_uid, ?) WHERE id = ?").bind(text(s.sale_uid), existing.id).run();
+    return;
   }
-  if (existing) return;
   let saleId = existing && existing.id;
   const shiftId = await mappedId(db, "cash_shifts", event.device_id, s.shift_id);
   if (!saleId) {
@@ -422,8 +443,8 @@ async function applySale(db, event, payload) {
         receipt_code, subtotal, discount, discount_total, tax, tax_total, shipping, net_sales,
         total_sales, cash_paid, store_credit_used, is_exchange, exchange_origin_sale_id, notes,
         is_voided, voided_at, void_reason, voided_by,
-        cloud_event_id, cloud_device_id, cloud_local_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        cloud_event_id, cloud_device_id, cloud_local_id, sale_uid
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).bind(
       text(s.created_at, now()), num(s.total_amount ?? s.total_sales), text(s.payment_method || payload.payment_method, "CASH"),
       text(s.customer_name ?? payload.customer_name), shiftId, nullable(s.receipt_date), nullable(s.receipt_seq),
@@ -431,10 +452,11 @@ async function applySale(db, event, payload) {
       num(s.shipping), num(s.net_sales ?? s.total_sales), num(s.total_sales ?? s.total_amount), num(s.cash_paid),
       num(s.store_credit_used), integer(s.is_exchange), nullable(s.exchange_origin_sale_id), text(s.notes ?? payload.notes),
       integer(s.is_voided), nullable(s.voided_at), text(s.void_reason), text(s.voided_by),
-      event.event_id, event.device_id, text(event.entity_id || payload.sale_id),
+      event.event_id, event.device_id, text(event.entity_id || payload.sale_id), nullable(s.sale_uid) || null,
     ).run();
     saleId = result.meta.last_row_id;
   }
+  await attachSaleCustomer(db, saleId, s);
   await db.prepare("DELETE FROM sale_items WHERE cloud_sale_event_id = ?").bind(event.event_id).run();
   const items = Array.isArray(payload.items) ? payload.items : [];
   const cartLines = Array.isArray(payload.cart_lines) ? payload.cart_lines : [];
@@ -491,7 +513,8 @@ async function applyReturn(db, event, payload) {
     return;
   }
   if (event.event_type !== "create") return;
-  const saleId = await mappedId(db, "sales", event.device_id, payload.original_sale_id) || integer(payload.original_sale_id);
+  const saleId = await saleIdFor(db, event, payload.original_sale_id, payload.original_sale || {});
+  if (!saleId) throw new Error("Original sale is not synchronized; return was not applied");
   let existing = await db.prepare("SELECT id FROM returns WHERE cloud_event_id = ? LIMIT 1").bind(event.event_id).first();
   if (!existing && event.device_id && localId) {
     existing = await db.prepare("SELECT id FROM returns WHERE cloud_device_id = ? AND cloud_local_id = ? LIMIT 1")
@@ -506,7 +529,7 @@ async function applyReturn(db, event, payload) {
         credit_refund, is_voided, cloud_event_id, cloud_device_id, cloud_local_id, cloud_original_sale_local_id
       ) VALUES (?, ?, ?, NULL, ?, 0, ?, 0, ?, ?, ?, ?)
     `).bind(
-      saleId, now(), num(payload.expected_total), text(payload.notes), num(payload.expected_total),
+      saleId, now(), num(payload.expected_total), text(payload.notes), num(payload.credit_refund ?? payload.expected_total),
       event.event_id, event.device_id, localId, text(payload.original_sale_id),
     ).run();
     returnId = result.meta.last_row_id;
@@ -522,9 +545,10 @@ async function applyReturn(db, event, payload) {
         WHERE cloud_device_id = ? AND cloud_local_id = ?
         LIMIT 1
       `).bind(event.device_id, text(line.sale_item_id)).first();
-      if (!saleItem) saleItem = await db.prepare("SELECT id, product_id FROM sale_items WHERE id = ? LIMIT 1")
-        .bind(integer(line.sale_item_id)).first();
+      if (!saleItem) saleItem = await db.prepare("SELECT id, product_id FROM sale_items WHERE id = ? AND sale_id = ? LIMIT 1")
+        .bind(integer(line.sale_item_id), saleId).first();
     }
+    if (!saleItem) throw new Error("Original receipt line is not synchronized; return was not applied");
     const productId = saleItem && saleItem.product_id || await productIdForLine(db, event, line);
     await adjustProductStock(db, productId, integer(line.qty));
     await db.prepare(`
@@ -612,10 +636,10 @@ async function applyBon(db, event, payload) {
     return;
   }
   if (event.event_type !== "create" && event.event_type !== "update") return;
-  const returnId = await mappedId(db, "returns", event.device_id, raw.return_id) || nullable(raw.return_id);
-  const saleId = await mappedId(db, "sales", event.device_id, raw.original_sale_id) || nullable(raw.original_sale_id);
-  const shiftId = await mappedId(db, "cash_shifts", event.device_id, raw.shift_id) || nullable(raw.shift_id);
-  const employeeId = await mappedId(db, "employees", event.device_id, raw.issued_by_employee_id) || nullable(raw.issued_by_employee_id);
+  const returnId = await mappedId(db, "returns", event.device_id, raw.return_id);
+  const saleId = await saleIdFor(db, event, raw.original_sale_id, payload.original_sale || {});
+  const shiftId = await mappedId(db, "cash_shifts", event.device_id, raw.shift_id);
+  const employeeId = await mappedId(db, "employees", event.device_id, raw.issued_by_employee_id);
   await db.prepare(`
     INSERT INTO bons (
       code, created_at, original_amount, remaining_amount, status, return_id,
@@ -645,6 +669,8 @@ async function applyBon(db, event, payload) {
 
 async function applyEvent(db, event) {
   const payload = parseJson(event.payload, {});
+  if (event.entity_type === "customer") return applyCustomer(db, event, payload);
+  if (event.entity_type === "loyalty_program") return applyLoyaltyProgram(db, payload);
   if (event.entity_type === "product") return applyProduct(db, event, payload);
   if (event.entity_type === "employee") return applyEmployee(db, event, payload);
   if (event.entity_type === "shift") return applyShift(db, event, payload);
@@ -657,10 +683,13 @@ async function applyEvent(db, event) {
 async function postEvents(db, body) {
   const events = Array.isArray(body) ? body : [body];
   for (const event of events) {
-    if (!event || !event.event_id || !event.device_id) continue;
+    if (!event || !event.event_id || !event.device_id) throw new Error("Events require event_id and device_id");
+    await atomicWrite(db, async (transaction) => {
+    if (await transaction.prepare("SELECT event_id FROM pos_sync_events WHERE event_id = ?").bind(text(event.event_id)).first()) return;
     const payload = typeof event.payload === "string" ? event.payload : JSON.stringify(event.payload || {});
     const insertedAt = text(event.inserted_at, now());
-    const result = await db.prepare(`
+    await applyEvent(transaction, { ...event, payload });
+    await transaction.prepare(`
       INSERT OR IGNORE INTO pos_sync_events (
         event_id, device_id, event_type, entity_type, entity_id, payload, created_at, schema_version, inserted_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -668,12 +697,52 @@ async function postEvents(db, body) {
       text(event.event_id), text(event.device_id), text(event.event_type), text(event.entity_type),
       text(event.entity_id), payload, text(event.created_at, now()), integer(event.schema_version, 1), insertedAt,
     ).run();
-    if (result.meta.changes) await applyEvent(db, { ...event, payload });
+    });
   }
 }
 
 async function postProducts(db, body) {
   for (const product of Array.isArray(body) ? body : [body]) await upsertProduct(db, product);
+}
+
+// D1 batch() commits all statements or rolls them all back. A revision fence
+// rejects a plan if another API writer changed the database during its reads.
+export async function atomicWrite(db, operation) {
+  await db.prepare("CREATE TABLE IF NOT EXISTS pos_write_revision (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)").run();
+  await db.prepare("INSERT OR IGNORE INTO pos_write_revision (id, revision) VALUES (1, 0)").run();
+  const { revision } = await db.prepare("SELECT revision FROM pos_write_revision WHERE id=1").first();
+  const statements = [];
+  const transaction = {
+    prepare(sql) {
+      return {
+        values: [],
+        bind(...values) { this.values = values; return this; },
+        first(...args) { return db.prepare(sql).bind(...this.values).first(...args); },
+        all() { return db.prepare(sql).bind(...this.values).all(); },
+        async run() {
+          let query = sql;
+          let values = this.values;
+          let id = 0;
+          // New headers and their dependent items must share the same batch.
+          if (/^\s*INSERT INTO (sales|returns|customers|customer_loyalty_benefits|customer_points_ledger)\s*\(/i.test(query)) {
+            const random = crypto.getRandomValues(new Uint32Array(2));
+            id = (random[0] & 0xffff) * 0x100000000 + random[1] + 1;
+            query = query.replace(/^(\s*INSERT INTO (?:sales|returns|customers|customer_loyalty_benefits|customer_points_ledger)\s*\()/i, "$1id, ")
+              .replace(/(\bVALUES\s*\()/i, "$1?, ");
+            values = [id, ...values];
+          }
+          statements.push(db.prepare(query).bind(...values));
+          return { meta: { changes: 1, last_row_id: id } };
+        },
+      };
+    },
+  };
+  const result = await operation(transaction);
+  if (statements.length) {
+    const fence = db.prepare("UPDATE pos_write_revision SET revision = CASE WHEN revision = ? THEN revision + 1 ELSE NULL END WHERE id=1").bind(revision);
+    await db.batch([fence, ...statements]);
+  }
+  return result;
 }
 
 async function postPrintJobs(db, body) {
@@ -701,7 +770,7 @@ export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: JSON_HEADERS });
     const url = new URL(request.url);
-    if (url.pathname === "/health") return response({ ok: true, service: "maskpos-cloud-api" });
+    if (url.pathname === "/health") return response({ ok: true, service: "maskpos-cloud-api", sync_protocol: 2 });
 
     const auth = request.headers.get("authorization") || "";
     if (!env.POS_API_TOKEN || auth !== `Bearer ${env.POS_API_TOKEN}`) return response({ error: "Unauthorized" }, 401);
@@ -715,12 +784,16 @@ export default {
       if (request.method === "GET") return response(await getRows(env.DB, table, url));
       const body = await request.json();
       if (request.method === "PATCH") {
-        return response(await patchRows(env.DB, table, url, body, request.headers.get("prefer") || ""));
+        if (!["products", "pos_print_jobs"].includes(table) || (table === "pos_print_jobs" && Object.keys(body || {}).some((key) => !["status", "claimed_by", "claimed_at", "printed_at", "failed_at", "last_error"].includes(key)))) {
+          return response({ error: "Use sync events to modify business records" }, 403);
+        }
+        await atomicWrite(env.DB, (transaction) => patchRows(transaction, table, url, body, ""));
+        return response((request.headers.get("prefer") || "").includes("return=representation") ? await getRows(env.DB, table, url) : []);
       }
       if (request.method !== "POST") return response({ error: "Method not allowed" }, 405);
       if (table === "pos_sync_events") await postEvents(env.DB, body);
-      else if (table === "products") await postProducts(env.DB, body);
-      else if (table === "pos_print_jobs") await postPrintJobs(env.DB, body);
+      else if (table === "products") await atomicWrite(env.DB, (transaction) => postProducts(transaction, body));
+      else if (table === "pos_print_jobs") await atomicWrite(env.DB, (transaction) => postPrintJobs(transaction, body));
       else return response({ error: "Writes are not allowed for this table" }, 405);
       return response([], 201);
     } catch (error) {

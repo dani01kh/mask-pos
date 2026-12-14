@@ -16,6 +16,10 @@ import json
 import os
 import sys
 import threading
+import hashlib
+import hmac
+import secrets
+import time
 
 # Ensure server uses a persistent working directory (next to EXE when frozen)
 # Allow parent to override via MASKPOS_DATA_DIR for consistent host/shared DB.
@@ -45,8 +49,12 @@ except Exception:
 from typing import List
 from return_policy import normalize_return_window_days
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+import pos_security as security
+import pos_storage
+import pos_offers
 
 import pos_logic as L  # single source of truth for DB schema + logic
 try:
@@ -77,6 +85,91 @@ for _attr in ("DB_PATH", "DB_FILE", "DB_FILENAME", "DB", "DBNAME", "DB_NAME", "S
 
 app = FastAPI(title="MaskPOS Server", version="1.0")
 
+_AUTH_LOCK = threading.Lock()
+_CHALLENGES = {}
+_MANAGER_SESSIONS = {}
+_CASHIER_WRITES = {
+    "/sales/create", "/returns/create", "/bons/create", "/customers/upsert",
+    "/products/quick/resolve",
+    "/partial-payments/collect",
+    "/shifts/open", "/shifts/close", "/shifts/close_with_takeout", "/cash_movements/record",
+    "/employees/verify_pin", "/auth/challenge", "/auth/manager",
+    "/analytics/send_daily_report_whatsapp", "/analytics/send_daily_report_email",
+    "/inventory/tools/save_view", "/inventory/tools/delete_view", "/inventory/tools/save_count_draft", "/assistant/report",
+}
+
+
+@app.middleware("http")
+async def authorize_request(request: Request, call_next):
+    if request.url.path == "/health" and request.method == "GET":
+        return await call_next(request)
+    acknowledgment = os.environ.get("MASKPOS_UPDATE_ACK_PATH", "")
+    if acknowledgment and request.method not in {"GET", "HEAD"}:
+        try:
+            state = json.loads((Path(acknowledgment).parent / "result.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            state = {}
+        if state.get("state") != "success":
+            return JSONResponse({"detail": "The Host update is completing. Retry shortly."}, status_code=503)
+    expected = security.device_token(BASE_DIR, create=True)
+    supplied = request.headers.get("authorization", "")
+    if not hmac.compare_digest(supplied, "Bearer " + expected):
+        return JSONResponse({"detail": "Host access key is missing or invalid. Pair this terminal in Settings."}, status_code=401)
+    if ((request.method not in {"GET", "HEAD"} and request.url.path not in _CASHIER_WRITES)
+            or request.url.path == "/debug/db_test"):
+        session = request.headers.get("x-maskpos-manager", "")
+        with _AUTH_LOCK:
+            now = time.monotonic()
+            expired = [key for key, value in _MANAGER_SESSIONS.items() if value[0] <= now]
+            for key in expired:
+                _MANAGER_SESSIONS.pop(key, None)
+            entry = _MANAGER_SESSIONS.get(session)
+        if not entry or entry[1] != security.manager_material(BASE_DIR)[1]:
+            return JSONResponse({"detail": "Manager authorization is required. Reopen the manager screen."}, status_code=403)
+    return await call_next(request)
+
+
+@app.post("/auth/challenge")
+def manager_challenge():
+    salt, digest = security.manager_material(BASE_DIR)
+    if not salt or not digest:
+        raise HTTPException(503, "Set up the manager password on the Host PC first.")
+    if not security.attempt_allowed("manager"):
+        raise HTTPException(429, "Too many failed manager attempts. Try again in five minutes.")
+    challenge = secrets.token_urlsafe(32)
+    with _AUTH_LOCK:
+        now = time.monotonic()
+        for key in list(_CHALLENGES):
+            if _CHALLENGES[key] <= now:
+                _CHALLENGES.pop(key, None)
+        if len(_CHALLENGES) >= 100:
+            raise HTTPException(429, "Too many pending authorizations.")
+        _CHALLENGES[challenge] = now + 30
+    return {"challenge": challenge, "salt": salt, "rounds": security.ROUNDS}
+
+
+class ManagerProofIn(BaseModel):
+    challenge: str
+    proof: str
+
+
+@app.post("/auth/manager")
+def manager_authorize(proof: ManagerProofIn):
+    if not security.attempt_allowed("manager"):
+        raise HTTPException(429, "Too many failed manager attempts.")
+    with _AUTH_LOCK:
+        expires = _CHALLENGES.pop(proof.challenge, 0)
+    _, digest = security.manager_material(BASE_DIR)
+    expected = hmac.new(digest.encode(), proof.challenge.encode(), hashlib.sha256).hexdigest()
+    ok = expires > time.monotonic() and bool(digest) and hmac.compare_digest(expected, proof.proof)
+    security.record_attempt("manager", ok)
+    if not ok:
+        raise HTTPException(403, "Manager authorization failed.")
+    session = secrets.token_urlsafe(32)
+    with _AUTH_LOCK:
+        _MANAGER_SESSIONS[session] = (time.monotonic() + 900, digest)
+    return {"ok": True, "session": session, "expires_in": 900}
+
 
 @app.get("/health")
 def health():
@@ -84,8 +177,10 @@ def health():
     import socket
     return {
         "ok": True,
+        "service": "maskpos",
+        "auth_required": True,
+        "api_version": 1,
         "name": os.environ.get("MASKPOS_HOSTNAME") or socket.gethostname() or "Host",
-        "db_path": str(DB_PATH),
     }
 
 @app.get('/debug/base_dir')
@@ -124,6 +219,11 @@ class ProductUpdateIn(BaseModel):
     category: str | None = ""
     brand: str | None = ""
 
+class QuickProductIn(BaseModel):
+    name: str
+    sell_price: float
+    barcode: str | None = None
+
 class StockAdjustIn(BaseModel):
     product_id: int
     delta_qty: int
@@ -151,6 +251,22 @@ class SaleCreateIn(BaseModel):
     customer_name: str = ""
     order_discount_total: float = 0.0
     notes: str = ""
+    customer_id: int | None = None
+    customer_phone: str = ""
+    loyalty_benefit_id: int | None = None
+    loyalty_discount_pct: float = 0.0
+    loyalty_discount_amount: float = 0.0
+    loyalty_points_redeemed: int = 0
+    loyalty_points_discount_amount: float = 0.0
+    request_id: str | None = None
+    partial_payment: dict | None = None
+
+
+class BalancePaymentIn(BaseModel):
+    sale_uid: str
+    amount: float
+    method: str
+    request_id: str
 
 class SaleDeleteIn(BaseModel):
     sale_id: int
@@ -180,13 +296,6 @@ class ReturnCreateIn(BaseModel):
     original_sale_id: int
     returned_lines: List[dict]
     notes: str = ""
-    customer_id: int | None = None
-    customer_phone: str = ""
-    loyalty_benefit_id: int | None = None
-    loyalty_discount_pct: float = 0.0
-    loyalty_discount_amount: float = 0.0
-    loyalty_points_redeemed: int = 0
-    loyalty_points_discount_amount: float = 0.0
 
 class CustomerUpsertIn(BaseModel):
     phone: str
@@ -281,6 +390,12 @@ class OffersConfigIn(BaseModel):
     spin_wheel_prizes: list | None = None
     return_exchange_days: int | None = None
 
+
+class OfferDefinitionIn(BaseModel):
+    field: str
+    key: str
+    record: dict | None = None
+
 class SendDailyReportEmailIn(BaseModel):
     day: str
     source: str = "manual"
@@ -307,25 +422,11 @@ def _config_path() -> Path:
 
 
 def _load_config() -> dict:
-    try:
-        p = _config_path()
-        return json.loads(p.read_text(encoding="utf-8") or "{}") if p.exists() else {}
-    except Exception:
-        return {}
+    return security.ConfigSnapshot(security.read_config(BASE_DIR))
 
 
 def _save_config(cfg: dict) -> None:
-    path = _config_path()
-    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp_path.write_text(json.dumps(cfg or {}, indent=2), encoding="utf-8")
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
+    security.save_snapshot(BASE_DIR, cfg)
 
 
 def _offers_config_payload() -> dict:
@@ -335,6 +436,8 @@ def _offers_config_payload() -> dict:
         "seasonal_sales_map": cfg.get("seasonal_sales_map") or {},
         "bundle_offers_enabled": bool(cfg.get("bundle_offers_enabled", True)),
         "bundle_offers_map": cfg.get("bundle_offers_map") or {},
+        "mixed_bundle_offers": cfg.get("mixed_bundle_offers") or {},
+        "catalog_groups": cfg.get("catalog_groups") or {},
         "spin_wheel_prizes": cfg.get("spin_wheel_prizes") or [],
         "return_exchange_days": normalize_return_window_days(cfg.get("return_exchange_days", 0)),
     }
@@ -444,6 +547,16 @@ def api_get_offers_config():
     return _offers_config_payload()
 
 
+@app.post("/config/offer-definition")
+def api_save_offer_definition(offer: OfferDefinitionIn):
+    try:
+        records = pos_offers.save_definition(BASE_DIR, offer.field, offer.key, offer.record)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _cloud_enqueue("update", "config", "pos_config", _offers_config_payload())
+    return {"items": records}
+
+
 @app.post("/config/offers")
 def api_set_offers_config(c: OffersConfigIn):
     cfg = _load_config()
@@ -501,12 +614,6 @@ def api_list_products(query: str = ""):
     rows = L.list_products(query)
     return {"items": _as_list(rows)}
 
-
-@app.get("/products/list")
-def api_list_products(query: str = ""):
-    rows = L.list_products(query)
-    return {"items": _as_list(rows)}
-
 @app.get("/products/by_barcode/{barcode}")
 def api_find_by_barcode(barcode: str):
     row = L.find_product_by_barcode(barcode)
@@ -520,6 +627,19 @@ def api_find_by_barcode_any(barcode: str):
 @app.get("/products/quick")
 def api_list_quick_products(query: str = "", include_deleted: int = 1):
     return {"items": _as_list(L.list_quick_products(query, bool(include_deleted)))}
+
+
+@app.post("/products/quick/resolve")
+def api_resolve_quick_product(p: QuickProductIn):
+    try:
+        product, created = L.add_product(
+            p.name, category="Quick", sell_price=p.sell_price, barcode=p.barcode, reuse_quick=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if created:
+        _cloud_enqueue("create", "product", product["barcode"], product)
+    return {"item": product}
 
 @app.get("/products/reorder-suggestions")
 def api_reorder_suggestions(days: int = 30, target_days: int = 14, supplier: str = "", limit: int = 1000):
@@ -620,7 +740,7 @@ def api_get_loyalty_program():
 @app.post("/loyalty/program")
 def api_set_loyalty_program(p: LoyaltyProgramIn):
     try:
-        return L.set_loyalty_program(
+        program = L.set_loyalty_program(
             p.enrollment_enabled, p.spend_threshold, p.discount_pct,
             p.benefit_uses, p.benefit_days,
             p.program_type, p.points_per_dollar, p.points_threshold,
@@ -629,6 +749,8 @@ def api_set_loyalty_program(p: LoyaltyProgramIn):
             p.points_spend_per_point,
             p.points_reward_uses,
         )
+        _cloud_enqueue("update", "loyalty_program", "1", program)
+        return program
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -642,7 +764,10 @@ def api_customer_by_phone(phone: str):
 @app.post("/customers/upsert")
 def api_upsert_customer(p: CustomerUpsertIn):
     try:
-        return {"customer": L.upsert_customer(p.phone, p.name)}
+        customer = L.upsert_customer(p.phone, p.name)
+        if supabase_sync is not None and supabase_sync.cloud_configured():
+            supabase_sync.enqueue_customer_snapshot(pos_storage.current_connection(), BASE_DIR, customer["id"])
+        return {"customer": customer}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -660,6 +785,82 @@ def api_customer_analytics(customer_id: int, sale_limit: int = 500):
         return L.get_customer_analytics(customer_id, sale_limit)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+class InventoryToolIn(BaseModel):
+    args: list = []
+    kwargs: dict = {}
+
+
+class ReceiveStockIn(BaseModel):
+    product_id: int
+    quantity: int
+    new_cost: float | None = None
+    new_price: float | None = None
+    note: str = "Stock received"
+    employee_name: str = ""
+
+
+@app.get("/inventory/tools/{operation}")
+def inventory_tool_read(operation: str, arguments: str = "{}"):
+    import inventory_tools
+    if operation not in inventory_tools.READ_OPERATIONS:
+        raise HTTPException(404, "Unsupported inventory operation")
+    try:
+        payload = InventoryToolIn(**json.loads(arguments))
+        result = inventory_tools.call_on_host(operation, DB_PATH, payload.args, payload.kwargs)
+        return {"result": result}
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/inventory/tools/{operation}")
+def inventory_tool_write(operation: str, payload: InventoryToolIn):
+    import inventory_tools
+    if operation not in inventory_tools.WRITE_OPERATIONS:
+        raise HTTPException(404, "Unsupported inventory operation")
+    try:
+        return {"result": inventory_tools.call_on_host(operation, DB_PATH, payload.args, payload.kwargs)}
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/inventory/receive")
+def inventory_receive(payload: ReceiveStockIn):
+    try:
+        product = L.receive_stock(**payload.model_dump())
+        _cloud_enqueue("update", "product", product["barcode"], product)
+        return {"product": product}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/assistant/context")
+def assistant_context(question: str):
+    import ai_assistant
+    import inventory_tools
+    if len(question) > 8000:
+        raise HTTPException(400, "The question is too long")
+    with inventory_tools.host_execution():
+        return {"context": ai_assistant.build_business_context(DB_PATH, question)}
+
+
+class AssistantReportIn(BaseModel):
+    args: dict
+
+
+@app.post("/assistant/report")
+def assistant_report(payload: AssistantReportIn):
+    from ai_assistant import build_assistant_report
+    import base64
+    try:
+        result = build_assistant_report(payload.args, DB_PATH, BASE_DIR / "reports")
+        path = Path(result.pop("path"))
+        if path.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError("The report is too large to transfer. Use a shorter date range.")
+        return result | {"filename": path.name, "content": base64.b64encode(path.read_bytes()).decode("ascii")}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 # ---------------- Sales ----------------
@@ -680,6 +881,7 @@ def api_create_sale(s: SaleCreateIn):
             s.loyalty_discount_amount,
             s.loyalty_points_redeemed,
             s.loyalty_points_discount_amount,
+            request_id=s.request_id, partial_payment=s.partial_payment,
         )
         _cloud_enqueue("create", "sale", sale_id, _sale_payload(
             sale_id,
@@ -704,6 +906,27 @@ def api_create_sale(s: SaleCreateIn):
 def api_search_sales(query: str = "", include_voided: int = 1, limit: int = 200):
     return {"items": _as_list(L.search_sales(query, bool(include_voided), limit))}
 
+
+@app.get("/checkout/{request_id}")
+def api_checkout_result(request_id: str):
+    return {"checkout": L.checkout_result(request_id), "partial_payments": True}
+
+
+@app.get("/partial-payments")
+def api_list_partial_payments(query: str = "", include_settled: bool = False):
+    return {"items": L.list_partial_payments(query, include_settled)}
+
+
+@app.post("/partial-payments/collect")
+def api_collect_partial_payment(p: BalancePaymentIn):
+    try:
+        account, payment = L.collect_partial_payment(p.sale_uid, p.amount, p.method, p.request_id)
+        if payment:
+            _cloud_enqueue("create", "cash_movement", payment["id"], payment)
+        return {"account": account}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 @app.get("/sales/{sale_id}/receipt")
 def api_sale_receipt(sale_id: int):
     sale, items = L.get_sale_receipt_data(sale_id)
@@ -726,8 +949,11 @@ def api_sale_detail_wr(sale_id: int):
 
 @app.get("/sales/by_receipt_scan")
 def api_by_receipt_scan(scan: str):
-    sale, items = L.get_sale_by_receipt_scan(scan)
-    return {"sale": sale, "items": items}
+    try:
+        sale, items = L.get_sale_by_receipt_scan(scan)
+        return {"sale": sale, "items": items}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
 
 @app.post("/sales/delete")
 def api_delete_sale(d: SaleDeleteIn):
@@ -809,18 +1035,22 @@ def api_create_return(r: ReturnCreateIn):
     try:
         rid, total = L.create_return(r.original_sale_id, r.returned_lines, r.notes or "")
         validated_lines = r.returned_lines
+        saved_return = {}
         try:
-            _return, validated_lines = L.get_return_detail(rid)
+            saved_return, validated_lines = L.get_return_detail(rid)
         except Exception:
             pass
+        credit_amount = float(saved_return.get("credit_refund", total) or 0.0)
         _cloud_enqueue("create", "return", rid, {
             "return_id": int(rid or 0),
             "original_sale_id": int(r.original_sale_id or 0),
+            "original_sale": dict(L.get_sale_receipt_data(r.original_sale_id)[0]),
             "returned_lines": validated_lines,
-            "notes": r.notes or "",
+            "notes": saved_return.get("notes", r.notes or ""),
             "expected_total": float(total or 0.0),
+            "credit_refund": credit_amount,
         })
-        return {"return_id": int(rid), "total_return_amount": float(total)}
+        return {"return_id": int(rid), "total_return_amount": float(total), "credit_refund": credit_amount}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -907,7 +1137,7 @@ def api_void_bon(b: BonVoidIn):
 @app.get("/employees/list")
 def api_list_employees(active_only: int = 1):
     rows = L.list_employees(bool(active_only))
-    return {"items": _as_list(rows)}
+    return {"items": [{key: value for key, value in dict(row).items() if key != "pin"} for row in rows]}
 
 @app.post("/employees/ensure")
 def api_ensure_employee(e: EnsureEmployeeIn):
@@ -936,14 +1166,7 @@ def api_employee_has_pin(name: str):
 def api_verify_employee_pin(e: EmployeePinIn):
     conn = L.get_conn()
     try:
-        row = conn.execute(
-            "SELECT pin FROM employees WHERE name = ? LIMIT 1",
-            (str(e.name or "").strip(),),
-        ).fetchone()
-        if not row:
-            return {"ok": False}
-        stored = str(row["pin"] or "").strip()
-        return {"ok": (not stored) or str(e.pin or "").strip() == stored}
+        return {"ok": security.verify_employee(conn, e.name, str(e.pin or ""))}
     finally:
         conn.close()
 
@@ -1166,6 +1389,7 @@ def api_discount_impact(start_date: str, end_date: str, limit: int = 100):
     return L.analytics_discount_impact(start_date, end_date, limit)
 
 @app.post("/analytics/send_daily_report_email")
+@app.post("/analytics/send_daily_report_whatsapp")
 def api_send_daily_report_email(p: SendDailyReportEmailIn):
     day = p.day
     source = p.source
@@ -1181,24 +1405,24 @@ def api_send_daily_report_email(p: SendDailyReportEmailIn):
     except Exception:
         return {"ok": False, "message": "Invalid report date."}
 
-    cfg = backend.get_daily_report_email_config()
-    if not bool(cfg.get("enabled", True)):
-        return {"ok": False, "message": "Daily report email is disabled in Settings."}
+    cfg = backend.get_whatsapp_config()
+    if not bool(cfg.get("enabled", False)):
+        return {"ok": False, "message": "Daily report WhatsApp is disabled in Settings."}
 
     if (not force) and source == "schedule" and str(cfg.get("last_auto_sent_date") or "") == day:
         return {"ok": True, "message": "Already sent today."}
     if (not force) and source not in ("close", "schedule") and str(cfg.get("last_sent_date") or "") == day:
-        return {"ok": True, "message": f"The daily report for {day} was already emailed."}
+        return {"ok": True, "message": f"The daily report for {day} was already sent on WhatsApp."}
 
     missing = []
-    if not str(cfg.get("sender_email") or "").strip():
-        missing.append("sender email")
-    if not str(cfg.get("smtp_username") or "").strip():
-        missing.append("SMTP username")
-    if not str(cfg.get("smtp_password") or "").strip():
-        missing.append("SMTP app password")
+    if not str(cfg.get("phone_number_id") or "").strip():
+        missing.append("Phone Number ID")
+    if not str(cfg.get("access_token") or "").strip():
+        missing.append("access token")
+    if not (cfg.get("recipients") or []):
+        missing.append("recipient phone number")
     if missing:
-        return {"ok": False, "message": "Email settings are incomplete on the host: " + ", ".join(missing)}
+        return {"ok": False, "message": "WhatsApp settings are incomplete on the host: " + ", ".join(missing)}
 
     try:
         d = datetime.strptime(day, "%Y-%m-%d")
@@ -1232,16 +1456,16 @@ def api_send_daily_report_email(p: SendDailyReportEmailIn):
         )
 
         attachments = [result.get("path", ""), drawer_pdf.get("path", "")]
-        ok, msg = backend.send_daily_report_email(subject, body, attachments, cfg.get("recipients"))
+        ok, msg = backend.send_daily_report_whatsapp(subject, body, attachments, cfg.get("recipients"))
         if ok:
             try:
-                backend.mark_daily_report_email_sent(day, source=source)
+                backend.mark_daily_report_whatsapp_sent(day, source=source)
             except Exception:
                 pass
             return {"ok": True, "message": msg}
         return {"ok": False, "message": msg}
     except Exception as exc:
-        return {"ok": False, "message": f"SMTP sending failed on host: {exc}"}
+        return {"ok": False, "message": f"WhatsApp sending failed on host: {exc}"}
 
 
 class BulkEditIn(BaseModel):
@@ -1304,6 +1528,25 @@ def api_recreate_repair(p: RecreateRepairIn):
         if snap:
             _cloud_enqueue("create", "product", p.barcode, snap)
     return {"ok": ok}
+
+
+def _atomic_server_mutation(function):
+    from functools import wraps
+    import inspect
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if supabase_sync is not None and supabase_sync.cloud_configured():
+            supabase_sync.init_sync(DB_PATH)
+        with pos_storage.operation(function.__name__):
+            return function(*args, **kwargs)
+    wrapped.__signature__ = inspect.signature(function, eval_str=True)
+    return wrapped
+
+
+for _route in app.routes:
+    if "POST" in getattr(_route, "methods", set()) and not _route.path.startswith("/auth/"):
+        _route.endpoint = _atomic_server_mutation(_route.endpoint)
+        _route.dependant.call = _route.endpoint
 
 
 def main():

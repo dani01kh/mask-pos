@@ -1,5 +1,11 @@
 PRAGMA foreign_keys = OFF;
 
+CREATE TABLE IF NOT EXISTS pos_write_revision (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    revision INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO pos_write_revision(id, revision) VALUES (1, 0);
+
 CREATE TABLE IF NOT EXISTS pos_sync_events (
     event_id TEXT PRIMARY KEY,
     device_id TEXT NOT NULL,
@@ -111,7 +117,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_movements_cloud
     ON cash_movements (cloud_device_id, cloud_local_id);
 
 CREATE TABLE IF NOT EXISTS sales (
+    customer_id INTEGER,
+    customer_phone TEXT NOT NULL DEFAULT '',
+    loyalty_benefit_id INTEGER,
+    loyalty_benefit_uid TEXT,
+    loyalty_discount_pct REAL NOT NULL DEFAULT 0,
+    loyalty_discount_amount REAL NOT NULL DEFAULT 0,
+    loyalty_points_earned INTEGER NOT NULL DEFAULT 0,
+    loyalty_points_redeemed INTEGER NOT NULL DEFAULT 0,
+    loyalty_points_discount_amount REAL NOT NULL DEFAULT 0,
+    loyalty_earned_benefit_id INTEGER,
+    loyalty_reward_message TEXT NOT NULL DEFAULT '',
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sale_uid TEXT,
     created_at TEXT NOT NULL,
     total_amount REAL NOT NULL DEFAULT 0,
     payment_method TEXT NOT NULL DEFAULT 'CASH',
@@ -139,6 +157,7 @@ CREATE TABLE IF NOT EXISTS sales (
 );
 CREATE INDEX IF NOT EXISTS idx_sales_cloud_local
     ON sales (cloud_device_id, cloud_local_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_uid ON sales(sale_uid);
 
 CREATE TABLE IF NOT EXISTS sale_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,6 +173,8 @@ CREATE TABLE IF NOT EXISTS sale_items (
     line_discount REAL NOT NULL DEFAULT 0,
     product_barcode TEXT NOT NULL DEFAULT '',
     product_category TEXT NOT NULL DEFAULT '',
+    product_brand TEXT NOT NULL DEFAULT '',
+    product_location TEXT NOT NULL DEFAULT '',
     cost_price REAL NOT NULL DEFAULT 0,
     supplier TEXT NOT NULL DEFAULT '',
     cloud_event_id TEXT UNIQUE,
@@ -239,3 +260,53 @@ CREATE TABLE IF NOT EXISTS bon_redemptions (
     cloud_local_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_bon_redemptions_bon ON bon_redemptions (bon_id);
+
+CREATE TABLE IF NOT EXISTS customers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL DEFAULT '',
+            phone_e164 TEXT NOT NULL UNIQUE,
+            phone_display TEXT NOT NULL DEFAULT '',
+            country_code TEXT NOT NULL DEFAULT '+961',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        , points_balance INTEGER NOT NULL DEFAULT 0, points_expires_at TEXT, sync_revision INTEGER NOT NULL DEFAULT 0);
+
+CREATE TABLE IF NOT EXISTS loyalty_program (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enrollment_enabled INTEGER NOT NULL DEFAULT 0,
+            spend_threshold REAL NOT NULL DEFAULT 100,
+            discount_pct REAL NOT NULL DEFAULT 10,
+            benefit_uses INTEGER NOT NULL DEFAULT 3,
+            benefit_days INTEGER NOT NULL DEFAULT 30,
+            updated_at TEXT NOT NULL
+        , program_type TEXT NOT NULL DEFAULT 'DISCOUNT', points_per_dollar REAL NOT NULL DEFAULT 1, points_spend_per_point REAL NOT NULL DEFAULT 1, points_threshold INTEGER NOT NULL DEFAULT 100, points_reward_value REAL NOT NULL DEFAULT 5, points_min_purchase REAL NOT NULL DEFAULT 20, points_max_redemption REAL NOT NULL DEFAULT 10, points_expiry_days INTEGER NOT NULL DEFAULT 365, points_reward_uses INTEGER NOT NULL DEFAULT 1);
+
+CREATE TABLE IF NOT EXISTS customer_loyalty_benefits (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER NOT NULL,
+            activated_at TEXT NOT NULL,
+            expires_at TEXT,
+            uses_limit INTEGER,
+            uses_used INTEGER NOT NULL DEFAULT 0,
+            discount_pct REAL NOT NULL,
+            spend_threshold REAL NOT NULL,
+            source_sale_id INTEGER UNIQUE,
+            status TEXT NOT NULL DEFAULT 'ACTIVE', reward_source TEXT NOT NULL DEFAULT 'PURCHASE_THRESHOLD', points_cost INTEGER NOT NULL DEFAULT 0, benefit_uid TEXT,
+            FOREIGN KEY(customer_id) REFERENCES customers(id),
+            FOREIGN KEY(source_sale_id) REFERENCES sales(id)
+        );
+
+CREATE TABLE IF NOT EXISTS customer_points_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            customer_id INTEGER NOT NULL,
+            sale_id INTEGER,
+            return_id INTEGER,
+            created_at TEXT NOT NULL,
+            points_delta INTEGER NOT NULL,
+            reason TEXT NOT NULL DEFAULT '', ledger_uid TEXT,
+            FOREIGN KEY(customer_id) REFERENCES customers(id),
+            FOREIGN KEY(sale_id) REFERENCES sales(id),
+            FOREIGN KEY(return_id) REFERENCES returns(id)
+        );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_benefits_uid ON customer_loyalty_benefits(benefit_uid);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_uid ON customer_points_ledger(ledger_uid);

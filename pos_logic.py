@@ -11,6 +11,15 @@ import sqlite3
 import random
 import re
 import math
+import hashlib
+import json
+import uuid
+from collections import Counter
+import heapq
+from money import amount as money_amount, cents as money_cents, decimal_amount, allocate_discount, refund_amount
+import pos_security as security
+import pos_storage
+import pos_offers
 from datetime import datetime, date, timedelta
 from return_policy import return_policy_for_sale, return_window_override_requested
 
@@ -29,38 +38,26 @@ def _base_dir() -> Path:
 DB_PATH = str(_base_dir() / "pos.db")
 # ---------------- DB HELPERS ----------------
 
-def get_conn():
-    conn = sqlite3.connect(DB_PATH, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
 
 
-def _now_iso():
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _col_exists(cur, table, col):
-    cur.execute(f"PRAGMA table_info({table})")
-    cols = [r[1] for r in cur.fetchall()]
-    return col in cols
 
 
-def _table_info(cur, table):
-    cur.execute(f"PRAGMA table_info({table})")
-    # columns: cid, name, type, notnull, dflt_value, pk
-    return cur.fetchall()
 
 
-def _table_cols(cur, table):
-    cur.execute(f"PRAGMA table_info({table})")
-    return [r[1] for r in cur.fetchall()]
 
 
-def _ensure_column(cur, table, col, col_def_sql):
-    if not _col_exists(cur, table, col):
-        cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def_sql}")
+
+
+def _ensure_checkout_schema(cur):
+    cur.execute("""CREATE TABLE IF NOT EXISTS checkout_requests (
+        request_id TEXT PRIMARY KEY, request_hash TEXT NOT NULL,
+        sale_id INTEGER NOT NULL, created_at TEXT NOT NULL, sale_uid TEXT)""")
+    _ensure_column(cur, "checkout_requests", "sale_uid", "TEXT")
+    cur.execute("""UPDATE checkout_requests SET sale_uid=COALESCE(
+        (SELECT sale_uid FROM sales WHERE id=checkout_requests.sale_id),
+        'missing:' || request_id) WHERE sale_uid IS NULL OR sale_uid=''""")
 
 
 def _ensure_customer_loyalty_schema(cur):
@@ -111,6 +108,7 @@ def _ensure_customer_loyalty_schema(cur):
     cur.execute("CREATE INDEX IF NOT EXISTS idx_loyalty_customer ON customer_loyalty_benefits(customer_id, activated_at DESC)")
     _ensure_column(cur, "customers", "points_balance", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(cur, "customers", "points_expires_at", "TEXT")
+    _ensure_column(cur, "customers", "sync_revision", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(cur, "loyalty_program", "program_type", "TEXT NOT NULL DEFAULT 'DISCOUNT'")
     _ensure_column(cur, "loyalty_program", "points_per_dollar", "REAL NOT NULL DEFAULT 1")
     _ensure_column(cur, "loyalty_program", "points_spend_per_point", "REAL NOT NULL DEFAULT 1")
@@ -122,6 +120,9 @@ def _ensure_customer_loyalty_schema(cur):
     _ensure_column(cur, "loyalty_program", "points_reward_uses", "INTEGER NOT NULL DEFAULT 1")
     _ensure_column(cur, "customer_loyalty_benefits", "reward_source", "TEXT NOT NULL DEFAULT 'PURCHASE_THRESHOLD'")
     _ensure_column(cur, "customer_loyalty_benefits", "points_cost", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(cur, "customer_loyalty_benefits", "benefit_uid", "TEXT")
+    cur.execute("UPDATE customer_loyalty_benefits SET benefit_uid=lower(hex(randomblob(16))) WHERE benefit_uid IS NULL OR benefit_uid=''")
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_benefits_uid ON customer_loyalty_benefits(benefit_uid)")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS customer_points_ledger (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -137,6 +138,9 @@ def _ensure_customer_loyalty_schema(cur):
         )
     """)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_points_customer ON customer_points_ledger(customer_id, created_at DESC)")
+    _ensure_column(cur, "customer_points_ledger", "ledger_uid", "TEXT")
+    cur.execute("UPDATE customer_points_ledger SET ledger_uid=lower(hex(randomblob(16))) WHERE ledger_uid IS NULL OR ledger_uid=''")
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_uid ON customer_points_ledger(ledger_uid)")
 
 
 def _backfill_cash_shift_daily_numbers(cur):
@@ -175,453 +179,6 @@ def _backfill_cash_shift_daily_numbers(cur):
         pass
 
 
-def init_db():
-    conn = None
-    try:
-        conn = get_conn()
-        conn.execute("PRAGMA journal_mode=WAL")
-        cur = conn.cursor()
-
-        # Base tables (preferred schema)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS products (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            barcode TEXT NOT NULL UNIQUE,
-            name TEXT NOT NULL,
-            category TEXT,
-            brand TEXT,
-            location TEXT,
-            sell_price REAL NOT NULL DEFAULT 0,
-            stock_qty INTEGER NOT NULL DEFAULT 0,
-            low_stock_level INTEGER NOT NULL DEFAULT 0,
-            is_deleted INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS sales (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            total_amount REAL NOT NULL DEFAULT 0,
-            payment_method TEXT NOT NULL DEFAULT 'CASH',
-            customer_name TEXT NOT NULL DEFAULT '',
-            shift_id INTEGER
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS sale_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sale_id INTEGER NOT NULL,
-            product_id INTEGER,
-            name TEXT NOT NULL,
-            price REAL NOT NULL DEFAULT 0,
-            qty INTEGER NOT NULL DEFAULT 0,
-            line_total REAL NOT NULL DEFAULT 0,
-            FOREIGN KEY(sale_id) REFERENCES sales(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS employees (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE,
-            pin TEXT,
-            is_active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS cash_shifts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            opened_at TEXT NOT NULL,
-            closed_at TEXT,
-            opening_cash REAL NOT NULL DEFAULT 0,
-            closing_cash REAL,
-            notes TEXT,
-            employee_id INTEGER,
-            shift_date TEXT,
-            shift_seq INTEGER,
-            shift_code TEXT,
-            FOREIGN KEY(employee_id) REFERENCES employees(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS returns (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            original_sale_id INTEGER NOT NULL,
-            created_at TEXT NOT NULL,
-            total_return_amount REAL NOT NULL DEFAULT 0,
-            shift_id INTEGER,
-            notes TEXT,
-            FOREIGN KEY(original_sale_id) REFERENCES sales(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS return_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            return_id INTEGER NOT NULL,
-            sale_item_id INTEGER,
-            product_id INTEGER,
-            name TEXT NOT NULL,
-            price REAL NOT NULL DEFAULT 0,
-            qty INTEGER NOT NULL DEFAULT 0,
-            line_total REAL NOT NULL DEFAULT 0,
-            FOREIGN KEY(return_id) REFERENCES returns(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS bons (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            code TEXT NOT NULL UNIQUE,
-            created_at TEXT NOT NULL,
-            original_amount REAL NOT NULL DEFAULT 0,
-            remaining_amount REAL NOT NULL DEFAULT 0,
-            status TEXT NOT NULL DEFAULT 'ACTIVE',
-            return_id INTEGER,
-            original_sale_id INTEGER,
-            shift_id INTEGER,
-            issued_by_employee_id INTEGER,
-            issued_by_name TEXT,
-            signature_text TEXT,
-            notes TEXT,
-            redeemed_at TEXT,
-            last_redeemed_at TEXT,
-            voided_at TEXT,
-            void_notes TEXT,
-            FOREIGN KEY(return_id) REFERENCES returns(id),
-            FOREIGN KEY(original_sale_id) REFERENCES sales(id),
-            FOREIGN KEY(shift_id) REFERENCES cash_shifts(id),
-            FOREIGN KEY(issued_by_employee_id) REFERENCES employees(id)
-        )
-        """)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS bon_redemptions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            bon_id INTEGER NOT NULL,
-            sale_id INTEGER,
-            created_at TEXT NOT NULL,
-            amount REAL NOT NULL DEFAULT 0,
-            shift_id INTEGER,
-            notes TEXT,
-            FOREIGN KEY(bon_id) REFERENCES bons(id),
-            FOREIGN KEY(sale_id) REFERENCES sales(id),
-            FOREIGN KEY(shift_id) REFERENCES cash_shifts(id)
-        )
-        """)
-
-        # Customer identity and loyalty are kept separate from receipts so one
-        # customer can be linked to every purchase without rewriting history.
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS customers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL DEFAULT '',
-            phone_e164 TEXT NOT NULL UNIQUE,
-            phone_display TEXT NOT NULL DEFAULT '',
-            country_code TEXT NOT NULL DEFAULT '+961',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS loyalty_program (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            enrollment_enabled INTEGER NOT NULL DEFAULT 0,
-            spend_threshold REAL NOT NULL DEFAULT 100,
-            discount_pct REAL NOT NULL DEFAULT 10,
-            benefit_uses INTEGER NOT NULL DEFAULT 3,
-            benefit_days INTEGER NOT NULL DEFAULT 30,
-            updated_at TEXT NOT NULL
-        )
-        """)
-        cur.execute("""
-        INSERT OR IGNORE INTO loyalty_program
-            (id, enrollment_enabled, spend_threshold, discount_pct, benefit_uses, benefit_days, updated_at)
-        VALUES (1, 0, 100, 10, 3, 30, ?)
-        """, (_now_iso(),))
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS customer_loyalty_benefits (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            customer_id INTEGER NOT NULL,
-            activated_at TEXT NOT NULL,
-            expires_at TEXT,
-            uses_limit INTEGER,
-            uses_used INTEGER NOT NULL DEFAULT 0,
-            discount_pct REAL NOT NULL,
-            spend_threshold REAL NOT NULL,
-            source_sale_id INTEGER UNIQUE,
-            status TEXT NOT NULL DEFAULT 'ACTIVE',
-            FOREIGN KEY(customer_id) REFERENCES customers(id),
-            FOREIGN KEY(source_sale_id) REFERENCES sales(id)
-        )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_customers_name ON customers(name)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_loyalty_customer ON customer_loyalty_benefits(customer_id, activated_at DESC)")
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS cash_movements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            shift_id INTEGER,
-            movement_type TEXT NOT NULL DEFAULT 'OUT',
-            amount_usd REAL NOT NULL DEFAULT 0,
-            amount_lbp REAL NOT NULL DEFAULT 0,
-            lbp_per_usd REAL NOT NULL DEFAULT 89500,
-            amount_value REAL NOT NULL DEFAULT 0,
-            reason TEXT NOT NULL DEFAULT '',
-            employee_id INTEGER,
-            employee_name TEXT,
-            notes TEXT,
-            FOREIGN KEY(shift_id) REFERENCES cash_shifts(id),
-            FOREIGN KEY(employee_id) REFERENCES employees(id)
-        )
-        """)
-
-        # Migrations / compatibility columns
-        _ensure_column(cur, "products", "is_deleted", "INTEGER NOT NULL DEFAULT 0")
-
-        # Employees migrations (older DBs may miss these columns)
-        # NOTE: when adding columns via ALTER TABLE, keep them nullable/defaulted for compatibility.
-        _ensure_column(cur, "employees", "is_active", "INTEGER NOT NULL DEFAULT 1")
-        _ensure_column(cur, "employees", "created_at", "TEXT")
-        # backfill missing created_at
-        try:
-            cur.execute("UPDATE employees SET created_at = COALESCE(created_at, ?) WHERE created_at IS NULL OR created_at = ''", (_now_iso(),))
-        except Exception:
-            pass
-
-        # Sales compatibility
-        _ensure_column(cur, "products", "location", "TEXT")
-        _ensure_column(cur, "products", "cost_price", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "products", "supplier", "TEXT NOT NULL DEFAULT ''")
-        # Optional manager-only purchasing data. These stay optional so the
-        # cashier product-creation flow remains unchanged.
-        _ensure_column(cur, "products", "cost_price", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "products", "supplier", "TEXT NOT NULL DEFAULT ''")
-
-        _ensure_column(cur, "sales", "total_amount", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "shift_id", "INTEGER")
-
-        # Customer-facing receipt numbering (keeps internal sale id hidden)
-        _ensure_column(cur, "sales", "receipt_date", "TEXT")
-        _ensure_column(cur, "sales", "receipt_seq", "INTEGER")
-        _ensure_column(cur, "sales", "receipt_code", "TEXT")
-
-        # Common POS/analytics style columns that some of your old DBs used
-        _ensure_column(cur, "sales", "subtotal", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "discount", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "discount_total", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "tax", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "tax_total", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "shipping", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "net_sales", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "total_sales", "REAL NOT NULL DEFAULT 0")
-
-        # Tender/accounting columns (required to keep exchanges + returns from corrupting cash totals)
-        _ensure_column(cur, "sales", "cash_paid", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "store_credit_used", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "is_exchange", "INTEGER NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "exchange_origin_sale_id", "INTEGER")
-        _ensure_column(cur, "sales", "customer_id", "INTEGER")
-        _ensure_column(cur, "sales", "customer_phone", "TEXT NOT NULL DEFAULT ''")
-        _ensure_column(cur, "sales", "loyalty_benefit_id", "INTEGER")
-        _ensure_column(cur, "sales", "loyalty_discount_pct", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "loyalty_discount_amount", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "loyalty_earned_benefit_id", "INTEGER")
-        _ensure_column(cur, "sales", "loyalty_reward_message", "TEXT NOT NULL DEFAULT ''")
-        _ensure_column(cur, "sales", "loyalty_points_earned", "INTEGER NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "loyalty_points_redeemed", "INTEGER NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sales", "loyalty_points_discount_amount", "REAL NOT NULL DEFAULT 0")
-
-        # Sale-item accounting columns for correct prorated returns
-        _ensure_column(cur, "sale_items", "gross_line_total", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "sale_items", "discount_allocated", "REAL NOT NULL DEFAULT 0")
-
-        # Return accounting columns (cash vs credit). Existing systems may only have total_return_amount.
-        _ensure_column(cur, "returns", "cash_refund", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "returns", "credit_refund", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "returns", "is_voided", "INTEGER NOT NULL DEFAULT 0")
-        _ensure_column(cur, "returns", "voided_at", "TEXT")
-        _ensure_column(cur, "returns", "void_notes", "TEXT")
-
-        _ensure_column(cur, "bons", "remaining_amount", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "bons", "status", "TEXT NOT NULL DEFAULT 'ACTIVE'")
-        _ensure_column(cur, "bons", "signature_text", "TEXT")
-        _ensure_column(cur, "bons", "last_redeemed_at", "TEXT")
-        _ensure_column(cur, "bons", "voided_at", "TEXT")
-        _ensure_column(cur, "bons", "void_notes", "TEXT")
-
-        _ensure_column(cur, "bons", "remaining_amount", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "bons", "status", "TEXT NOT NULL DEFAULT 'ACTIVE'")
-        _ensure_column(cur, "bons", "signature_text", "TEXT")
-        _ensure_column(cur, "bons", "last_redeemed_at", "TEXT")
-        _ensure_column(cur, "bons", "voided_at", "TEXT")
-        _ensure_column(cur, "bons", "void_notes", "TEXT")
-        _ensure_column(cur, "cash_shifts", "shift_date", "TEXT")
-        _ensure_column(cur, "cash_shifts", "shift_seq", "INTEGER")
-        _ensure_column(cur, "cash_shifts", "shift_code", "TEXT")
-        _ensure_column(cur, "cash_shifts", "opening_usd", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "cash_shifts", "opening_lbp", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "cash_shifts", "closing_usd", "REAL")
-        _ensure_column(cur, "cash_shifts", "closing_lbp", "REAL")
-        _ensure_column(cur, "cash_shifts", "lbp_per_usd", "REAL NOT NULL DEFAULT 89500")
-        _backfill_cash_shift_daily_numbers(cur)
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS cash_movements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            shift_id INTEGER,
-            movement_type TEXT NOT NULL DEFAULT 'OUT',
-            amount_usd REAL NOT NULL DEFAULT 0,
-            amount_lbp REAL NOT NULL DEFAULT 0,
-            lbp_per_usd REAL NOT NULL DEFAULT 89500,
-            amount_value REAL NOT NULL DEFAULT 0,
-            reason TEXT NOT NULL DEFAULT '',
-            employee_id INTEGER,
-            employee_name TEXT,
-            notes TEXT,
-            FOREIGN KEY(shift_id) REFERENCES cash_shifts(id),
-            FOREIGN KEY(employee_id) REFERENCES employees(id)
-        )
-        """)
-
-        _ensure_column(cur, "cash_movements", "created_at", "TEXT")
-        _ensure_column(cur, "cash_movements", "shift_id", "INTEGER")
-        _ensure_column(cur, "cash_movements", "movement_type", "TEXT NOT NULL DEFAULT 'OUT'")
-        _ensure_column(cur, "cash_movements", "amount_usd", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "cash_movements", "amount_lbp", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "cash_movements", "lbp_per_usd", "REAL NOT NULL DEFAULT 89500")
-        _ensure_column(cur, "cash_movements", "amount_value", "REAL NOT NULL DEFAULT 0")
-        _ensure_column(cur, "cash_movements", "reason", "TEXT NOT NULL DEFAULT ''")
-        _ensure_column(cur, "cash_movements", "employee_id", "INTEGER")
-        _ensure_column(cur, "cash_movements", "employee_name", "TEXT")
-        _ensure_column(cur, "cash_movements", "notes", "TEXT")
-
-        cur.execute("""
-        CREATE TABLE IF NOT EXISTS inventory_movements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            product_id INTEGER,
-            barcode TEXT NOT NULL DEFAULT '',
-            product_name TEXT NOT NULL DEFAULT '',
-            movement_type TEXT NOT NULL DEFAULT 'ADJUSTMENT',
-            qty_change INTEGER NOT NULL DEFAULT 0,
-            qty_before INTEGER NOT NULL DEFAULT 0,
-            qty_after INTEGER NOT NULL DEFAULT 0,
-            reason TEXT NOT NULL DEFAULT '',
-            reference_type TEXT NOT NULL DEFAULT '',
-            reference_id TEXT NOT NULL DEFAULT '',
-            employee_name TEXT NOT NULL DEFAULT '',
-            notes TEXT NOT NULL DEFAULT '',
-            FOREIGN KEY(product_id) REFERENCES products(id)
-        )
-        """)
-
-        # Some older DBs had "total" instead of "total_amount"
-        sales_cols = set(_table_cols(cur, "sales"))
-        if "total" in sales_cols and "total_amount" in sales_cols:
-            try:
-                cur.execute("""
-                    UPDATE sales
-                    SET total_amount = COALESCE(total, 0)
-                    WHERE (total_amount IS NULL OR total_amount = 0)
-                      AND total IS NOT NULL AND total != 0
-                """)
-            except Exception:
-                pass
-
-
-        # Backfill tender columns for legacy data (best-effort).
-        # Non-cash tenders must never inflate the physical cash drawer.
-        try:
-            cur.execute("""
-                UPDATE sales
-                SET cash_paid = 0,
-                    store_credit_used = COALESCE(store_credit_used, 0),
-                    is_exchange = CASE WHEN UPPER(COALESCE(payment_method,'')) = 'EXCHANGE' THEN 1 ELSE COALESCE(is_exchange,0) END
-                WHERE UPPER(COALESCE(payment_method,'')) IN ('EXCHANGE','STORE_CREDIT','CARD','DEBIT','CREDIT_CARD','WHISH')
-            """)
-            cur.execute("""
-                UPDATE sales
-                SET cash_paid = COALESCE(NULLIF(cash_paid, 0), total_amount),
-                    store_credit_used = COALESCE(store_credit_used, 0),
-                    is_exchange = CASE WHEN UPPER(COALESCE(payment_method,'')) = 'EXCHANGE' THEN 1 ELSE COALESCE(is_exchange,0) END
-                WHERE (cash_paid IS NULL OR cash_paid = 0)
-                  AND COALESCE(total_amount,0) > 0
-                  AND UPPER(COALESCE(payment_method,'')) NOT IN ('EXCHANGE','STORE_CREDIT','CARD','DEBIT','CREDIT_CARD','WHISH')
-            """)
-        except Exception:
-            pass
-
-        # Indices
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_sales_shift_id ON sales(shift_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_sale_items_sale_id ON sale_items(sale_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_shift_open ON cash_shifts(closed_at)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_employees_name ON employees(name)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_returns_sale ON returns(original_sale_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_return_items_return ON return_items(return_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_bons_code ON bons(code)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_bons_status ON bons(status)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_bons_return ON bons(return_id)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_bon_redemptions_bon ON bon_redemptions(bon_id)")
-        # ---------------- Schema migrations (safe ALTER TABLE) ----------------
-        # We keep the base schema minimal for older DBs, then add newer columns if missing.
-        # These columns are required for correct exchange/return accounting and analytics.
-        try:
-            # sales: track both merchandise total (total_sales) and cash collected (cash_paid)
-            _ensure_column(cur, "sales", "notes", "TEXT DEFAULT ''")
-            _ensure_column(cur, "sales", "subtotal", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sales", "discount_total", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sales", "tax_total", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sales", "shipping", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sales", "net_sales", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sales", "total_sales", "REAL NOT NULL DEFAULT 0")
-
-            # exchange/store-credit tracking
-            _ensure_column(cur, "sales", "store_credit_used", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sales", "cash_paid", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sales", "is_exchange", "INTEGER NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sales", "exchange_origin_sale_id", "INTEGER")
-
-            # optional customer-facing receipt fields
-            _ensure_column(cur, "sales", "receipt_date", "TEXT")
-            _ensure_column(cur, "sales", "receipt_seq", "INTEGER")
-            _ensure_column(cur, "sales", "receipt_code", "TEXT")
-
-            # sale_items: store gross/net for accurate discounted returns
-            _ensure_column(cur, "sale_items", "gross_line_total", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "sale_items", "discount_allocated", "REAL NOT NULL DEFAULT 0")
-
-            # returns: keep analytics stable even if your DB started without these
-            _ensure_column(cur, "returns", "cash_refund", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "returns", "credit_refund", "REAL NOT NULL DEFAULT 0")
-            _ensure_column(cur, "returns", "is_voided", "INTEGER NOT NULL DEFAULT 0")
-            _ensure_column(cur, "returns", "voided_at", "TEXT")
-            _ensure_column(cur, "returns", "void_notes", "TEXT")
-        except Exception:
-            # Migrations are best-effort; app can still run on older DBs.
-            pass
-
-
-
-        conn.commit()
-
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise
-    finally:
-        if conn:
-            conn.close()
 
 
 # A newer compatibility block below owns import-time initialization.
@@ -629,17 +186,8 @@ def init_db():
 
 # ---------------- BARCODE GENERATION ----------------
 
-def _generate_barcode_12():
-    return "".join(str(random.randint(0, 9)) for _ in range(12))
 
 
-def _unique_barcode(cur):
-    for _ in range(50):
-        code = _generate_barcode_12()
-        cur.execute("SELECT 1 FROM products WHERE barcode = ?", (code,))
-        if not cur.fetchone():
-            return code
-    return datetime.now().strftime("%y%m%d%H%M%S")
 
 
 # ---------------- PRODUCTS / INVENTORY AUDIT ----------------
@@ -729,110 +277,10 @@ def update_product_details(product_id, cost_price=0.0, supplier=""):
     finally:
         conn.close()
 
-def add_product(name, category="", brand="", sell_price=0.0, stock_qty=0, low_stock_level=0, barcode=None, location="", cost_price=0.0, supplier=""):
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-
-        requested_barcode = "".join(ch for ch in str(barcode or "") if ch.isdigit())
-        if requested_barcode and len(requested_barcode) > 13:
-            raise ValueError("Barcode must be 13 digits or fewer.")
-        if requested_barcode:
-            cur.execute(
-                "SELECT id, name, is_deleted FROM products WHERE barcode = ? LIMIT 1",
-                (requested_barcode,),
-            )
-            existing = cur.fetchone()
-            if existing:
-                state = "archived" if int(existing["is_deleted"] or 0) else "active"
-                raise ValueError(
-                    f"Barcode {requested_barcode} belongs to {state} item "
-                    f"'{existing['name']}' (item #{existing['id']}). "
-                    "Open Quick Items to restore or edit it."
-                )
-        barcode = requested_barcode or _unique_barcode(cur)
-        cur.execute("""
-            INSERT INTO products (
-                barcode, name, category, brand, location, sell_price, stock_qty,
-                low_stock_level, is_deleted, created_at, cost_price, supplier
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-        """, (
-            str(barcode),
-            str(name).strip(),
-            str(category or "").strip(),
-            str(brand or "").strip(),
-            str(location or "").strip(),
-            float(sell_price or 0),
-            int(stock_qty or 0),
-            int(low_stock_level or 0),
-            _now_iso(),
-            max(0.0, float(cost_price or 0.0)),
-            str(supplier or "").strip(),
-        ))
-
-        product_id = int(cur.lastrowid)
-        if int(stock_qty or 0) != 0:
-            _record_inventory_movement_cur(
-                cur, product_id, int(stock_qty or 0), 0, int(stock_qty or 0),
-                movement_type="OPENING_STOCK", reason="Product created",
-            )
-
-        conn.commit()
-        return barcode
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise
-    finally:
-        if conn:
-            conn.close()
 
 
-def list_products(query=""):
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-
-        q = (query or "").strip()
-        if q:
-            like = f"%{q}%"
-            cur.execute("""
-                SELECT * FROM products
-                WHERE is_deleted = 0
-                  AND (name LIKE ? OR barcode LIKE ? OR category LIKE ? OR brand LIKE ? OR location LIKE ?)
-                ORDER BY name COLLATE NOCASE ASC
-            """, (like, like, like, like, like))
-        else:
-            cur.execute("""
-                SELECT * FROM products
-                WHERE is_deleted = 0
-                ORDER BY name COLLATE NOCASE ASC
-            """)
-
-        return cur.fetchall()
-    finally:
-        if conn:
-            conn.close()
 
 
-def find_product_by_barcode(barcode):
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT * FROM products
-            WHERE barcode = ?
-              AND is_deleted = 0
-            LIMIT 1
-        """, (str(barcode).strip(),))
-        return cur.fetchone()
-    finally:
-        if conn:
-            conn.close()
 
 
 def find_product_by_barcode_any(barcode):
@@ -956,205 +404,28 @@ def restore_product(product_id):
             conn.close()
 
 
-def update_product(product_id, name, sell_price, stock_qty, low_stock_level, location=""):
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        before_row = cur.execute(
-            "SELECT stock_qty FROM products WHERE id = ? LIMIT 1", (int(product_id),)
-        ).fetchone()
-        before_stock = int(before_row["stock_qty"] or 0) if before_row else int(stock_qty or 0)
-        cur.execute("""
-            UPDATE products
-            SET name = ?, sell_price = ?, stock_qty = ?, low_stock_level = ?, location = ?
-            WHERE id = ?
-        """, (
-            str(name).strip(),
-            float(sell_price or 0),
-            int(stock_qty or 0),
-            int(low_stock_level or 0),
-            str(location or "").strip(),
-            int(product_id)
-        ))
-        after_stock = int(stock_qty or 0)
-        if before_row and after_stock != before_stock:
-            _record_inventory_movement_cur(
-                cur, product_id, after_stock - before_stock, before_stock, after_stock,
-                movement_type="MANUAL_COUNT", reason="Product stock edited",
-            )
-        conn.commit()
-        return True
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise
-    finally:
-        if conn:
-            conn.close()
 
 
-def adjust_stock(
-    product_id,
-    delta_qty,
-    reason="Stock adjustment",
-    movement_type="ADJUSTMENT",
-    reference_type="",
-    reference_id="",
-    employee_name="",
-):
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        row = cur.execute(
-            "SELECT stock_qty FROM products WHERE id = ? LIMIT 1", (int(product_id),)
-        ).fetchone()
-        if not row:
-            return False
-        before_stock = int(row["stock_qty"] or 0)
-        cur.execute("""
-            UPDATE products
-            SET stock_qty = stock_qty + ?
-            WHERE id = ?
-        """, (int(delta_qty), int(product_id)))
-        changed = cur.rowcount > 0
-        if changed:
-            after_stock = before_stock + int(delta_qty)
-            _record_inventory_movement_cur(
-                cur, product_id, int(delta_qty), before_stock, after_stock,
-                movement_type=movement_type, reason=reason,
-                reference_type=reference_type, reference_id=reference_id,
-                employee_name=employee_name,
-            )
-        conn.commit()
-        return changed
-    except Exception:
-        if conn:
-            conn.rollback()
-        return False
-    finally:
-        if conn:
-            conn.close()
 
 
-def delete_product(product_id):
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("""
-            UPDATE products
-            SET is_deleted = 1
-            WHERE id = ?
-        """, (int(product_id),))
-        conn.commit()
-        return True
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise
-    finally:
-        if conn:
-            conn.close()
 
 
 # ---------------- EMPLOYEES ----------------
 
-def ensure_employee(name, pin=""):
-    nm = str(name or "").strip()
-    if not nm:
-        raise ValueError("Employee name required")
-
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("SELECT id FROM employees WHERE name = ? LIMIT 1", (nm,))
-        r = cur.fetchone()
-        if r:
-            return int(r["id"])
-
-        cur.execute("""
-            INSERT INTO employees (name, pin, is_active, created_at)
-            VALUES (?, ?, 1, ?)
-        """, (nm, str(pin or ""), _now_iso()))
-        conn.commit()
-        return int(cur.lastrowid)
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise
-    finally:
-        if conn:
-            conn.close()
 
 
-def list_employees(active_only=True):
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        if active_only:
-            cur.execute("SELECT * FROM employees WHERE is_active = 1 ORDER BY name COLLATE NOCASE ASC")
-        else:
-            cur.execute("SELECT * FROM employees ORDER BY name COLLATE NOCASE ASC")
-        return cur.fetchall()
-    finally:
-        if conn:
-            conn.close()
 
 
-def deactivate_employee(name: str) -> bool:
-    """Soft-remove employee from active list by setting is_active=0.
-
-    Returns True if an employee was updated, False if not found.
-    """
-    nm = str(name or "").strip()
-    if not nm:
-        return False
-
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("UPDATE employees SET is_active = 0 WHERE name = ?", (nm,))
-        conn.commit()
-        return cur.rowcount > 0
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise
-    finally:
-        if conn:
-            conn.close()
 
 
 # ---------------- CASH SHIFTS ----------------
 
-def get_open_shift():
-    conn = None
-    try:
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT cs.*, e.name AS employee_name
-            FROM cash_shifts cs
-            LEFT JOIN employees e ON e.id = cs.employee_id
-            WHERE cs.closed_at IS NULL
-            ORDER BY cs.id DESC
-            LIMIT 1
-        """)
-        return cur.fetchone()
-    finally:
-        if conn:
-            conn.close()
 
 
 # ---------------- DB HELPERS ----------------
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH, timeout=5.0)
+    conn = pos_storage.connect(DB_PATH, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -1442,6 +713,11 @@ def init_db():
         _ensure_column(cur, "sales", "receipt_date", "TEXT")
         _ensure_column(cur, "sales", "receipt_seq", "INTEGER")
         _ensure_column(cur, "sales", "receipt_code", "TEXT")
+        _ensure_column(cur, "sales", "sale_uid", "TEXT")
+        _ensure_column(cur, "sales", "loyalty_benefit_uid", "TEXT")
+        cur.execute("UPDATE sales SET sale_uid=lower(hex(randomblob(16))) WHERE sale_uid IS NULL OR sale_uid=''")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_uid ON sales(sale_uid)")
+        _ensure_checkout_schema(cur)
 
         # Common POS/analytics style columns that some of your old DBs used
         _ensure_column(cur, "sales", "subtotal", "REAL NOT NULL DEFAULT 0")
@@ -1632,7 +908,7 @@ def init_db():
                     END
                 WHERE (cash_paid IS NULL OR cash_paid = 0)
                   AND COALESCE(total_amount, 0) > 0
-                  AND UPPER(COALESCE(payment_method, '')) NOT IN ('EXCHANGE','STORE_CREDIT','CARD','DEBIT','CREDIT_CARD','WHISH')
+                  AND UPPER(COALESCE(payment_method, '')) NOT IN ('EXCHANGE','STORE_CREDIT','CARD','DEBIT','CREDIT_CARD','WHISH','PARTIAL')
             """)
         except Exception:
             pass
@@ -1661,6 +937,14 @@ def init_db():
         except Exception:
             pass
 
+        # Keep PIN storage backward-compatible until an update's startup check
+        # succeeds, so a failed update can still roll back to the old program.
+        if not os.environ.get("MASKPOS_UPDATE_NONCE"):
+            for employee in cur.execute("SELECT id, pin FROM employees WHERE COALESCE(pin,'') <> ''").fetchall():
+                pin = str(employee["pin"])
+                if not pin.startswith("pbkdf2_sha256$"):
+                    cur.execute("UPDATE employees SET pin=? WHERE id=?", (security.hash_secret(pin), employee["id"]))
+
         conn.commit()
 
     except Exception:
@@ -1682,76 +966,114 @@ def _generate_barcode_12():
     return "".join(str(random.randint(0, 9)) for _ in range(12))
 
 
-def _unique_barcode(cur):
+def _unique_barcode(cur, *, ean13=False):
+    if ean13:
+        from barcodes_pdf import to_ean13
     for _ in range(50):
         code = _generate_barcode_12()
+        if ean13:
+            if code.startswith("0"):
+                continue
+            code = to_ean13(code)
         cur.execute("SELECT 1 FROM products WHERE barcode = ?", (code,))
         if not cur.fetchone():
             return code
+    if ean13:
+        raise RuntimeError("Could not generate a unique barcode. Try again.")
     return datetime.now().strftime("%y%m%d%H%M%S")
 
 
 # ---------------- PRODUCTS ----------------
 
-def add_product(name, category="", brand="", sell_price=0.0, stock_qty=0, low_stock_level=0, barcode=None, location="", cost_price=0.0, supplier=""):
-    conn = None
+def _insert_product(cur, *, name, barcode, category="", brand="", sell_price=0.0, stock_qty=0,
+                    low_stock_level=0, location="", cost_price=0.0, supplier=""):
+    cur.execute("""
+        INSERT INTO products (
+            barcode, name, category, brand, location, sell_price, stock_qty,
+            low_stock_level, is_deleted, created_at, cost_price, supplier
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+    """, (
+        barcode, str(name).strip(), str(category or "").strip(), str(brand or "").strip(),
+        str(location or "").strip(), float(sell_price or 0), int(stock_qty or 0),
+        int(low_stock_level or 0), _now_iso(), max(0.0, float(cost_price or 0)), str(supplier or "").strip(),
+    ))
+    product_id = int(cur.lastrowid)
+    if int(stock_qty or 0):
+        _record_inventory_movement_cur(
+            cur, product_id, int(stock_qty), 0, int(stock_qty),
+            movement_type="OPENING_STOCK", reason="Product created",
+        )
+    return cur.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+
+
+def _resolve_quick_product(cur, name, sell_price, barcode="", initial_qty=0):
+    name = " ".join(str(name or "").split())
+    price = money_amount(sell_price)
+    if not name or price < 0 or (barcode and (not barcode.isdigit() or len(barcode) > 13)):
+        raise ValueError("Enter a name, a valid price, and a barcode of up to 13 digits.")
+    if barcode:
+        row = cur.execute("SELECT * FROM products WHERE barcode = ?", (barcode,)).fetchone()
+        if row:
+            if (row["is_deleted"] or " ".join(row["name"].split()).casefold() != name.casefold()
+                    or money_cents(row["sell_price"]) != money_cents(price)):
+                raise ValueError(f"Barcode {barcode} belongs to another item. Check the product before checkout.")
+            if str(row["category"] or "").strip().casefold() == "quick":
+                cur.execute("UPDATE products SET category = 'General' WHERE id = ?", (row["id"],))
+                if initial_qty:
+                    stock = int(row["stock_qty"] or 0)
+                    extra = max(0, initial_qty - stock)
+                    if extra:
+                        cur.execute("UPDATE products SET stock_qty = ? WHERE id = ?", (stock + extra, row["id"]))
+                        _record_inventory_movement_cur(cur, row["id"], extra, stock, stock + extra,
+                                                       movement_type="OPENING_STOCK", reason="Quick item added to Products")
+                return cur.execute("SELECT * FROM products WHERE id = ?", (row["id"],)).fetchone(), True
+            return row, False
+        return _insert_product(cur, name=name, barcode=barcode, sell_price=price,
+                               category="General", stock_qty=initial_qty), True
+
+    candidates = cur.execute(
+        """SELECT * FROM products WHERE is_deleted = 0
+           AND LOWER(TRIM(COALESCE(category, ''))) = 'quick' ORDER BY id DESC"""
+    )
+    for row in candidates:
+        if (" ".join(row["name"].split()).casefold() == name.casefold()
+                and money_cents(row["sell_price"]) == money_cents(price)):
+            return row, False
+    return _insert_product(cur, name=name, barcode=_unique_barcode(cur, ean13=True),
+                           sell_price=price, category="Quick"), True
+
+
+def add_product(name, category="", brand="", sell_price=0.0, stock_qty=0, low_stock_level=0, barcode=None,
+                location="", cost_price=0.0, supplier="", *, reuse_quick=False):
+    conn = get_conn()
     try:
-        conn = get_conn()
         cur = conn.cursor()
-
-        requested_barcode = "".join(ch for ch in str(barcode or "") if ch.isdigit())
-        if requested_barcode and len(requested_barcode) > 13:
+        requested = "".join(ch for ch in str(barcode or "") if ch.isdigit())
+        if len(requested) > 13:
             raise ValueError("Barcode must be 13 digits or fewer.")
-        if requested_barcode:
-            cur.execute(
-                "SELECT id, name, is_deleted FROM products WHERE barcode = ? LIMIT 1",
-                (requested_barcode,),
-            )
-            existing = cur.fetchone()
+        if reuse_quick:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row, changed = _resolve_quick_product(cur, name, sell_price, requested)
+            conn.commit()
+            return dict(row), changed
+
+        if requested:
+            existing = cur.execute("SELECT * FROM products WHERE barcode = ?", (requested,)).fetchone()
             if existing:
-                state = "archived" if int(existing["is_deleted"] or 0) else "active"
-                raise ValueError(
-                    f"Barcode {requested_barcode} belongs to {state} item "
-                    f"'{existing['name']}' (item #{existing['id']}). "
-                    "Open Quick Items to restore or edit it."
-                )
-        barcode = requested_barcode or _unique_barcode(cur)
-        cur.execute("""
-            INSERT INTO products (
-                barcode, name, category, brand, location, sell_price, stock_qty,
-                low_stock_level, is_deleted, created_at, cost_price, supplier
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-        """, (
-            str(barcode),
-            str(name).strip(),
-            str(category or "").strip(),
-            str(brand or "").strip(),
-            str(location or "").strip(),
-            float(sell_price or 0),
-            int(stock_qty or 0),
-            int(low_stock_level or 0),
-            _now_iso(),
-            max(0.0, float(cost_price or 0.0)),
-            str(supplier or "").strip(),
-        ))
-
-        product_id = int(cur.lastrowid)
-        if int(stock_qty or 0) != 0:
-            _record_inventory_movement_cur(
-                cur, product_id, int(stock_qty or 0), 0, int(stock_qty or 0),
-                movement_type="OPENING_STOCK", reason="Product created",
-            )
-
+                state = "archived" if existing["is_deleted"] else "active"
+                raise ValueError(f"Barcode {requested} belongs to {state} item '{existing['name']}'.")
+        barcode = requested or _unique_barcode(cur)
+        _insert_product(cur, name=name, barcode=barcode, category=category, brand=brand, sell_price=sell_price,
+                        stock_qty=stock_qty, low_stock_level=low_stock_level, location=location,
+                        cost_price=cost_price, supplier=supplier)
         conn.commit()
         return barcode
     except Exception:
-        if conn:
-            conn.rollback()
+        conn.rollback()
         raise
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
 
 def list_products(query=""):
@@ -1766,6 +1088,7 @@ def list_products(query=""):
             cur.execute("""
                 SELECT * FROM products
                 WHERE is_deleted = 0
+                  AND LOWER(TRIM(COALESCE(category, ''))) <> 'quick'
                   AND (name LIKE ? OR barcode LIKE ? OR category LIKE ? OR brand LIKE ? OR location LIKE ?)
                 ORDER BY name COLLATE NOCASE ASC
             """, (like, like, like, like, like))
@@ -1773,6 +1096,7 @@ def list_products(query=""):
             cur.execute("""
                 SELECT * FROM products
                 WHERE is_deleted = 0
+                  AND LOWER(TRIM(COALESCE(category, ''))) <> 'quick'
                 ORDER BY name COLLATE NOCASE ASC
             """)
 
@@ -1892,6 +1216,43 @@ def adjust_stock(
             conn.close()
 
 
+def receive_stock(product_id, quantity, new_cost=None, new_price=None, note="Stock received", employee_name=""):
+    """Receive stock, update optional prices, and record history in one transaction."""
+    quantity_decimal = decimal_amount(quantity)
+    if quantity_decimal <= 0 or quantity_decimal != quantity_decimal.to_integral_value():
+        raise ValueError("Received quantity must be a positive whole number")
+    quantity = int(quantity_decimal)
+    for value in (new_cost, new_price):
+        if value is not None and decimal_amount(value) < 0:
+            raise ValueError("Prices cannot be negative")
+    import inventory_tools
+    with pos_storage.operation("receive_stock"), inventory_tools.host_execution():
+        inventory_tools.ensure_schema(DB_PATH)
+        conn = get_conn()
+        try:
+            before_row = conn.execute("SELECT * FROM products WHERE id=? AND COALESCE(is_deleted,0)=0", (int(product_id),)).fetchone()
+            if before_row is None:
+                raise ValueError("Product not found")
+            before = dict(before_row)
+            if not adjust_stock(product_id, quantity, note, "RECEIVING", employee_name=employee_name):
+                raise RuntimeError("Stock receipt failed")
+            if new_cost is not None:
+                conn.execute("UPDATE products SET cost_price=? WHERE id=?", (money_amount(new_cost), int(product_id)))
+            if new_price is not None:
+                price = money_amount(new_price)
+                conn.execute("UPDATE products SET sell_price=? WHERE id=?", (price, int(product_id)))
+                if price != money_amount(before["sell_price"]):
+                    conn.execute("INSERT INTO product_price_history(product_id,changed_at,old_price,new_price,reason) VALUES (?,?,?,?,?)",
+                                 (int(product_id), _now_iso(), before["sell_price"], price, "Stock received"))
+            after = dict(conn.execute("SELECT * FROM products WHERE id=?", (int(product_id),)).fetchone())
+            inventory_tools.record_action(DB_PATH, action_type="RECEIVING", product_id=product_id,
+                barcode=after["barcode"], product_name=after["name"], description=f"Received {quantity} unit(s)",
+                before=before, after=after, actor=employee_name)
+            return after
+        finally:
+            conn.close()
+
+
 def delete_product(product_id):
     conn = None
     try:
@@ -1932,7 +1293,7 @@ def ensure_employee(name, pin=""):
         cur.execute("""
             INSERT INTO employees (name, pin, is_active, created_at)
             VALUES (?, ?, 1, ?)
-        """, (nm, str(pin or ""), _now_iso()))
+        """, (nm, security.hash_secret(str(pin).strip()) if str(pin or "").strip() else "", _now_iso()))
         conn.commit()
         return int(cur.lastrowid)
     except Exception:
@@ -2366,6 +1727,9 @@ def record_cash_movement(
     reason = str(reason or "").strip()
     if not reason:
         raise ValueError("Reason is required.")
+
+    if reason.casefold() == "balance payment":
+        raise ValueError("Use Partial Payments to collect a balance.")
 
     mtype = str(movement_type or "OUT").strip().upper()
     if mtype not in ("OUT", "IN"):
@@ -3151,12 +2515,14 @@ def resolve_receipt_scan_to_sale_id(raw: str):
                 WHERE substr(created_at, 1, 10) = ?
                   AND receipt_code = ?
                 ORDER BY id DESC
-                LIMIT 1
+                LIMIT 2
                 """,
                 (date_str, code)
             )
-            row = cur.fetchone()
-            return int(row["id"]) if row else None
+            rows = cur.fetchall()
+            if len(rows) > 1:
+                raise ValueError("More than one receipt has this date and number. Use Sales Search to select the correct amount and sale ID.")
+            return int(rows[0]["id"]) if rows else None
         finally:
             if conn:
                 try:
@@ -3371,6 +2737,8 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
     conn = None
     try:
         conn = get_conn()
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         cur = conn.cursor()
 
         original_sale = cur.execute(
@@ -3379,6 +2747,11 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
         ).fetchone()
         if not original_sale:
             raise ValueError("Original sale not found")
+        if cur.execute("""SELECT 1 FROM return_items ri JOIN returns r ON r.id=ri.return_id
+            LEFT JOIN sale_items si ON si.id=ri.sale_item_id
+            WHERE r.original_sale_id=? AND COALESCE(r.is_voided,0)=0
+            AND (si.id IS NULL OR si.sale_id<>r.original_sale_id) LIMIT 1""", (int(original_sale_id),)).fetchone():
+            raise ValueError("This receipt has legacy returns without verified original item links. Review and reconcile its return history before another return.")
         policy = return_policy_for_sale(original_sale)
         if policy.get("expired") and not return_window_override_requested(notes):
             deadline = policy.get("deadline")
@@ -3391,6 +2764,11 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
         # Validate requested quantities against what was sold minus what was already returned.
         # This prevents "infinite" returning and stock appearing from nowhere.
         already = _returned_qty_map_for_sale(conn, int(original_sale_id))
+        returned_amounts = {int(row["sale_item_id"]): row["amount"] for row in cur.execute("""
+            SELECT ri.sale_item_id, SUM(ri.line_total) AS amount
+            FROM return_items ri JOIN returns r ON r.id=ri.return_id
+            WHERE r.original_sale_id=? AND COALESCE(r.is_voided,0)=0
+            GROUP BY ri.sale_item_id""", (int(original_sale_id),))}
 
         validated_lines = []
         for ln in returned_lines:
@@ -3436,8 +2814,11 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
                 unit_price = float(si["price"] or 0.0)
 
             # Use the requested quantity to compute returned line total (rounded to cents)
-            unit_price = round(unit_price, 2)
-            line_total = round(unit_price * req_qty, 2)
+            unit_price = money_amount(unit_price)
+            recorded_total = si["line_total"] if si["line_total"] is not None else decimal_amount(si["price"]) * sold_qty
+            line_total = refund_amount(recorded_total, sold_qty, prev, req_qty, returned_amounts.get(int(si["id"]), 0))
+            already[int(si["id"])] = prev + req_qty
+            returned_amounts[int(si["id"])] = money_amount(decimal_amount(returned_amounts.get(int(si["id"]), 0)) + decimal_amount(line_total))
 
             validated_lines.append({
                 "sale_item_id": int(si["id"]),
@@ -3471,6 +2852,14 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
         for ln in validated_lines:
             total_return += float(ln.get("line_total") or 0)
 
+        balance = _balance_summary(cur, original_sale)
+        debt_credit = min(total_return, balance["remaining"]) if balance else 0.0
+        notes = ";".join(part for part in str(notes or "").split(";")
+                         if part and not part.startswith("BALANCE_CREDIT="))
+        if debt_credit:
+            notes = f"{notes};BALANCE_CREDIT={debt_credit:.2f}".lstrip(";")
+        refundable = money_amount(decimal_amount(total_return) - decimal_amount(debt_credit))
+
         # Insert return row (schema-safe)
         ret_cols = set(_table_cols(cur, "returns"))
         cols = ["original_sale_id", "created_at", "total_return_amount", "shift_id", "notes"]
@@ -3480,7 +2869,7 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
             vals.append(0.0)
         if "credit_refund" in ret_cols:
             cols.append("credit_refund")
-            vals.append(float(total_return))
+            vals.append(refundable)
         cur.execute(
             f"INSERT INTO returns ({', '.join(cols)}) VALUES ({', '.join(['?']*len(cols))})",
             tuple(vals),
@@ -3803,7 +3192,8 @@ def create_bon(return_id: int | None = None, issued_by_name: str = "", signature
             if existing:
                 return _bon_dict(existing)
 
-            bon_amount = round(max(0.0, float(ret["total_return_amount"] or 0.0)), 2)
+            debt_credit = _balance_notes(ret["notes"]).get("BALANCE_CREDIT", 0)
+            bon_amount = money_amount(decimal_amount(ret["total_return_amount"]) - decimal_amount(debt_credit))
             original_sale_id = int(ret["original_sale_id"])
             shift_id = ret["shift_id"]
             if bon_amount <= 0.005:
@@ -4341,6 +3731,8 @@ def void_sale(sale_id, reason="", voided_by="", restore_stock=True):
             return False
         if int(sale["is_voided"] or 0):
             raise ValueError("This sale is already voided.")
+        if sale["payment_method"] == "PARTIAL":
+            raise ValueError("Use Returns for merchandise sold on a balance. Payment history stays with the original receipt.")
 
         active_returns = cur.execute(
             "SELECT COUNT(*) FROM returns WHERE original_sale_id = ? AND COALESCE(is_voided,0)=0",
@@ -4451,9 +3843,11 @@ def update_sale_payment_split(sale_id, cash_amount=0.0, whish_amount=0.0, card_a
         raise ValueError("A reason is required for a payment correction.")
     actor = " ".join(str(changed_by or "").replace("|", " ").split()).strip() or "Manager"
     try:
-        new_cash = round(max(0.0, float(cash_amount or 0.0)), 2)
-        new_whish = round(max(0.0, float(whish_amount or 0.0)), 2)
-        new_card = round(max(0.0, float(card_amount or 0.0)), 2)
+        new_cash = money_amount(cash_amount or 0)
+        new_whish = money_amount(whish_amount or 0)
+        new_card = money_amount(card_amount or 0)
+        if min(new_cash, new_whish, new_card) < 0:
+            raise ValueError("Payment amounts cannot be negative")
     except Exception as exc:
         raise ValueError("Payment amounts must be numbers.") from exc
 
@@ -4465,6 +3859,8 @@ def update_sale_payment_split(sale_id, cash_amount=0.0, whish_amount=0.0, card_a
             raise ValueError("Sale not found.")
         if int(sale["is_voided"] or 0):
             raise ValueError("A voided sale's payment method cannot be changed.")
+        if sale["payment_method"] == "PARTIAL":
+            raise ValueError("Use Returns for merchandise sold on a balance. Payment history stays with the original receipt.")
 
         old_method = str(sale["payment_method"] or "CASH").strip().upper()
         if old_method in ("EXCHANGE", "STORE_CREDIT"):
@@ -4491,8 +3887,8 @@ def update_sale_payment_split(sale_id, cash_amount=0.0, whish_amount=0.0, card_a
             old_whish = round(amount_due, 2)
         elif old_method in ("CARD", "CREDIT_CARD", "DEBIT") and old_card <= 0:
             old_card = round(amount_due, 2)
-        tender_total = round(new_cash + new_whish + new_card, 2)
-        if abs(tender_total - round(amount_due, 2)) > 0.01:
+        tender_total = money_amount(decimal_amount(new_cash) + decimal_amount(new_whish) + decimal_amount(new_card))
+        if money_cents(tender_total) != money_cents(amount_due):
             raise ValueError(f"Tender split must total ${amount_due:.2f}.")
         new_method = _sale_payment_method_from_tenders(new_cash, new_whish, new_card)
         if old_method == new_method and round(old_cash, 2) == round(new_cash, 2):
@@ -4596,6 +3992,8 @@ def reverse_cash_movement(movement_id, reason="", changed_by=""):
         movement = cur.execute("SELECT * FROM cash_movements WHERE id = ? LIMIT 1", (int(movement_id),)).fetchone()
         if not movement:
             raise ValueError("Cash movement not found.")
+        if movement["reason"] == "Balance payment":
+            raise ValueError("Balance payments are recorded against the customer receipt.")
         notes = str(movement["notes"] or "")
         if f"REVERSAL_OF={int(movement_id)}" in notes:
             raise ValueError("This movement is already a reversal entry.")
@@ -4674,6 +4072,8 @@ def delete_sale(sale_id, restore_stock=True):
         sale = cur.fetchone()
         if not sale:
             return False
+        if sale["payment_method"] == "PARTIAL":
+            raise ValueError("Use Returns for merchandise sold on a balance. Payment history stays with the original receipt.")
 
         _reverse_loyalty_for_sale_cur(cur, sale, deleting=True)
 
@@ -5076,18 +4476,224 @@ def get_customer_analytics(customer_id, sale_limit=500):
 
 # ---------------- SALES (FIXED FOR NOT NULL LEGACY COLUMNS) ----------------
 
+def _balance_notes(notes):
+    return dict(part.split("=", 1) for part in str(notes or "").split(";") if "=" in part)
+
+
+def _balance_summary(cur, sale, movements=None):
+    if sale["payment_method"] != "PARTIAL":
+        return None
+    initial = _balance_notes(sale["notes"])
+    billed = money_cents(sale["total_amount"])
+    paid_today = money_cents(initial.get("BALANCE_INITIAL", 0))
+    uid = str(sale["sale_uid"])
+    if movements is None:
+        movements = cur.execute(
+            "SELECT * FROM cash_movements WHERE reason = 'Balance payment' AND notes LIKE ? ORDER BY id",
+            (f"BALANCE_SALE={uid};%",),
+        ).fetchall()
+    payments = [{"created_at": sale["created_at"], "method": initial.get("BALANCE_METHOD", ""),
+                 "amount": paid_today / 100, "shift_id": sale["shift_id"]}]
+    paid_later = 0
+    for movement in movements:
+        notes = _balance_notes(movement["notes"])
+        value = money_cents(notes["BALANCE_AMOUNT"])
+        paid_later += value
+        payments.append({"created_at": movement["created_at"], "method": notes["BALANCE_METHOD"],
+                         "amount": value / 100, "shift_id": movement["shift_id"]})
+    return_rows = cur.execute(
+        "SELECT notes FROM returns WHERE original_sale_id = ? AND COALESCE(is_voided, 0) = 0", (sale["id"],),
+    )
+    credited = sum(money_cents(_balance_notes(row["notes"]).get("BALANCE_CREDIT", 0)) for row in return_rows)
+    return {
+        "sale_id": int(sale["id"]), "sale_uid": uid, "receipt_code": str(sale["receipt_code"] or sale["id"]),
+        "created_at": sale["created_at"], "customer_name": sale["customer_name"], "customer_phone": sale["customer_phone"],
+        "total": billed / 100, "paid": (paid_today + paid_later) / 100, "credited": credited / 100,
+        "remaining": max(0, billed - paid_today - paid_later - credited) / 100,
+        "payments": payments, "is_voided": bool(sale["is_voided"]),
+    }
+
+
+def list_partial_payments(query="", include_settled=False):
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        q = f"%{str(query or '').strip()}%"
+        sales = cur.execute(
+            """SELECT * FROM sales WHERE payment_method = 'PARTIAL' AND COALESCE(is_voided,0) = 0
+               AND (customer_name LIKE ? OR customer_phone LIKE ? OR receipt_code LIKE ?
+                    OR CAST(id AS TEXT) = ?)
+               ORDER BY id DESC""",
+            (q, q, q, str(query or "").strip()),
+        ).fetchall()
+        grouped = {}
+        for row in cur.execute("SELECT * FROM cash_movements WHERE reason='Balance payment' ORDER BY id"):
+            grouped.setdefault(_balance_notes(row["notes"]).get("BALANCE_SALE"), []).append(row)
+        accounts = []
+        for sale in sales:
+            account = _balance_summary(cur, sale, grouped.get(sale["sale_uid"], []))
+            if include_settled or account["remaining"] > 0:
+                accounts.append(account)
+        return accounts
+    finally:
+        conn.close()
+
+
+def collect_partial_payment(sale_uid, amount, method, request_id):
+    method = str(method or "").upper()
+    value = money_cents(amount)
+    request_id = str(request_id or "")
+    if (value <= 0 or method not in ("CASH", "WHISH", "CREDIT_CARD")
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_id)):
+        raise ValueError("Enter a payment amount, method, and valid request ID.")
+    conn = get_conn()
+    try:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        cur = conn.cursor()
+        sale = cur.execute("SELECT * FROM sales WHERE sale_uid = ? AND payment_method = 'PARTIAL'", (sale_uid,)).fetchone()
+        if not sale or sale["is_voided"]:
+            raise ValueError("This partial payment account is no longer active.")
+        notes = f"BALANCE_SALE={sale_uid};BALANCE_REQUEST={request_id};BALANCE_METHOD={method};BALANCE_AMOUNT={value / 100:.2f}"
+        previous = cur.execute(
+            "SELECT id, notes FROM cash_movements WHERE reason='Balance payment' AND instr(notes, ?) = 1",
+            (f"BALANCE_SALE={sale_uid};BALANCE_REQUEST={request_id};",),
+        ).fetchone()
+        if previous:
+            if previous["notes"] != notes:
+                raise ValueError("This payment request was already used for a different amount or method.")
+            return _balance_summary(cur, sale), None
+        if value > money_cents(_balance_summary(cur, sale)["remaining"]):
+            raise ValueError("The payment exceeds the current balance. Refresh and try again.")
+        shift = cur.execute("SELECT * FROM cash_shifts WHERE closed_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+        if not shift:
+            raise ValueError("Open a shift before recording a payment.")
+        cash_amount = value / 100 if method == "CASH" else 0.0
+        movement = cur.execute(
+            """INSERT INTO cash_movements (created_at, shift_id, movement_type, amount_usd, amount_lbp,
+                       lbp_per_usd, amount_value, reason, employee_id, notes)
+               VALUES (?, ?, 'IN', ?, 0, ?, ?, 'Balance payment', ?, ?)""",
+            (_now_iso(), shift["id"], cash_amount, float(shift["lbp_per_usd"] or 89500),
+             cash_amount, shift["employee_id"], notes),
+        )
+        payment = dict(cur.execute("SELECT * FROM cash_movements WHERE id = ?", (movement.lastrowid,)).fetchone())
+        account = _balance_summary(cur, sale)
+        conn.commit()
+        return account, payment
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _allocate_merged_items(cur, cart_lines):
+    groups = pos_offers.barcode_groups(pos_offers.get_definitions(
+        security.read_config(Path(DB_PATH).parent), "catalog_groups",
+    ))
+    if not groups and not any(line.get("catalog_group") for line in cart_lines):
+        return cart_lines
+    stock = {}
+    expanded = []
+    for line in cart_lines:
+        barcode = str(line.get("barcode") or "")
+        if not barcode and line.get("product_id"):
+            product = cur.execute("SELECT barcode FROM products WHERE id=?", (line["product_id"],)).fetchone()
+            barcode = str(product["barcode"]) if product else ""
+        group_entry = groups.get(barcode)
+        if not group_entry:
+            if line.get("catalog_group"):
+                raise ValueError("A merged product changed. Return to review before completing the sale.")
+            expanded.append(line)
+            continue
+        key, group = group_entry
+        if (line.get("catalog_group") != key or
+                money_cents(line.get("original_price", line.get("price"))) != money_cents(group["price"])):
+            raise ValueError(f"The price or barcodes for {group['name']} changed. Review the sale again.")
+        if key not in stock:
+            markers = ",".join("?" for _ in group["items"])
+            rows = cur.execute(
+                f"""SELECT id, barcode, stock_qty FROM products
+                    WHERE barcode IN ({markers}) AND is_deleted=0
+                      AND LOWER(TRIM(COALESCE(category,''))) <> 'quick'""", tuple(group["items"]),
+            ).fetchall()
+            stock[key] = [(-int(row["stock_qty"]), row["barcode"] != group["primary_barcode"],
+                           row["barcode"], int(row["id"])) for row in rows if row["stock_qty"] > 0]
+            heapq.heapify(stock[key])
+        pool = stock[key]
+        quantity = int(line["qty"])
+        if sum(-entry[0] for entry in pool) < quantity:
+            raise ValueError(f"Insufficient stock across the barcodes linked to {group['name']}.")
+        allocated = Counter()
+        for _ in range(quantity):
+            negative_stock, secondary, actual_barcode, product_id = heapq.heappop(pool)
+            allocated[(product_id, actual_barcode)] += 1
+            if negative_stock < -1:
+                heapq.heappush(pool, (negative_stock + 1, secondary, actual_barcode, product_id))
+        line_total = line.get("line_total", line.get("subtotal"))
+        total = money_cents(line_total if line_total is not None else decimal_amount(line.get("price")) * quantity)
+        running_qty = applied = 0
+        for (product_id, actual_barcode), take in allocated.items():
+            running_qty += take
+            amount = (2 * total * running_qty + quantity) // (2 * quantity)
+            expanded.append({**line, "product_id": product_id, "barcode": actual_barcode,
+                             "qty": take, "line_total": (amount - applied) / 100})
+            applied = amount
+    return expanded
+
+
 def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes="",
                 customer_id=None, customer_phone="", loyalty_benefit_id=None,
                 loyalty_discount_pct=0.0, loyalty_discount_amount=0.0,
-                loyalty_points_redeemed=0, loyalty_points_discount_amount=0.0):
+                loyalty_points_redeemed=0, loyalty_points_discount_amount=0.0, *, request_id=None, partial_payment=None):
     if not cart_lines:
         raise ValueError("Cannot create sale with empty cart")
+    if len(cart_lines) > 1000:
+        raise ValueError("The cart contains too many lines")
+    if partial_payment is not None and not isinstance(partial_payment, dict):
+        raise ValueError("Enter the first payment amount and method.")
+    for line in cart_lines:
+        qty = decimal_amount(line.get("qty") or 0)
+        if qty <= 0 or qty != qty.to_integral_value():
+            raise ValueError("Each cart line needs a positive whole quantity")
+        for field in ("price", "line_total", "subtotal", "original_price"):
+            if line.get(field) is not None and decimal_amount(line[field]) < 0:
+                raise ValueError("Prices and line totals cannot be negative")
+    request_id = str(request_id or "").strip()
+    if len(request_id) > 128:
+        raise ValueError("Invalid checkout request ID")
+    request_hash = hashlib.sha256(json.dumps({
+        "cart": cart_lines, "payment": payment_method, "name": customer_name,
+        "discount": order_discount_total, "notes": notes, "customer_id": customer_id,
+        "phone": customer_phone, "benefit": loyalty_benefit_id, "pct": loyalty_discount_pct,
+        "loyalty_discount": loyalty_discount_amount, "points": loyalty_points_redeemed,
+        "points_discount": loyalty_points_discount_amount,
+        **({"partial_payment": partial_payment} if partial_payment is not None else {}),
+    }, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    import supabase_sync
+    sync_enabled = supabase_sync.cloud_configured()
+    if sync_enabled:
+        supabase_sync.init_sync(Path(DB_PATH))
+        sync_device = supabase_sync._device_id(Path(DB_PATH).parent)
 
     conn = None
     try:
         conn = get_conn()
         cur = conn.cursor()
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        _ensure_checkout_schema(cur)
+        if request_id:
+            previous = cur.execute("SELECT request_hash, sale_id, sale_uid FROM checkout_requests WHERE request_id=?", (request_id,)).fetchone()
+            if previous:
+                if previous["request_hash"] != request_hash:
+                    raise ValueError("This checkout request was already used with different details")
+                original_sale = cur.execute("SELECT id FROM sales WHERE sale_uid=?", (previous["sale_uid"],)).fetchone()
+                if not original_sale:
+                    raise ValueError("This checkout was already processed and subsequently removed")
+                return int(original_sale["id"])
 
+        cart_lines = _allocate_merged_items(cur, cart_lines)
         created_at = _now_iso()
 
         # Resolve the customer inside the sale transaction. This keeps the
@@ -5147,15 +4753,15 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
 
         def _line_total(l):
             if l.get("line_total") is not None:
-                return float(l.get("line_total") or 0)
+                return money_amount(l.get("line_total") or 0)
             if l.get("subtotal") is not None:
-                return float(l.get("subtotal") or 0)
+                return money_amount(l.get("subtotal") or 0)
             price_ = float(l.get("price") or 0)
             qty_ = int(l.get("qty") or 0)
-            return price_ * qty_
+            return money_amount(decimal_amount(l.get("price") or 0) * qty_)
 
         line_subtotals = [float(_line_total(l) or 0.0) for l in cart_lines]
-        subtotal = sum(line_subtotals)
+        subtotal = money_amount(sum((decimal_amount(value) for value in line_subtotals), decimal_amount(0)))
 
         if loyalty_points_redeemed or loyalty_points_discount_amount:
             if not customer_row or not program or not int(program["enrollment_enabled"] or 0):
@@ -5178,7 +4784,7 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
 
         # order_discount_total is a real discount (seasonal/manual). Exchange credit is tracked separately via notes.
         try:
-            discount_total = float(order_discount_total or 0)
+            discount_total = money_amount(order_discount_total or 0)
         except Exception:
             discount_total = 0.0
         if discount_total < 0:
@@ -5189,8 +4795,8 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
         tax_total = 0.0
         shipping = 0.0
 
-        net_sales = subtotal - discount_total
-        total_sales = net_sales + shipping + tax_total
+        net_sales = money_amount(decimal_amount(subtotal) - decimal_amount(discount_total))
+        total_sales = money_amount(decimal_amount(net_sales) + decimal_amount(shipping) + decimal_amount(tax_total))
 
         # ---- Exchange/store-credit handling ----
         # The UI encodes exchange credit in notes like: "EXCHANGE_CREDIT_APPLIED=10.00;ORIG_SALE_ID=123"
@@ -5247,7 +4853,7 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
         if bon_credit > store_credit_used:
             bon_credit = float(store_credit_used)
 
-        amount_due = float(total_sales) - float(store_credit_used)
+        amount_due = money_amount(decimal_amount(total_sales) - decimal_amount(store_credit_used))
         if amount_due < 0:
             amount_due = 0.0
 
@@ -5273,6 +4879,27 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             cash_paid = float(amount_due)
             if cash_paid < 0:
                 cash_paid = 0.0
+
+        if partial_payment is not None:
+            if not customer_row or not customer_name.strip():
+                raise ValueError("Add a customer name and phone number to save a balance.")
+            paid = money_cents(partial_payment.get("amount"))
+            tender = str(partial_payment.get("method") or "").strip().upper()
+            if not 0 < paid < money_cents(amount_due) or tender not in ("CASH", "WHISH", "CREDIT_CARD"):
+                raise ValueError("The first payment must be greater than zero and less than the amount due.")
+            pm = "PARTIAL"
+            cash_paid = paid / 100 if tender == "CASH" else 0.0
+            notes = ";".join(
+                part for part in str(notes or "").split(";")
+                if part and not part.startswith(("BALANCE_", "PAYMENT_"))
+            )
+            notes = f"{notes};BALANCE_INITIAL={paid / 100:.2f};BALANCE_METHOD={tender}".lstrip(";")
+            if tender == "WHISH":
+                notes += f";PAYMENT_WHISH={paid / 100:.2f}"
+            elif tender == "CREDIT_CARD":
+                notes += f";PAYMENT_CARD={paid / 100:.2f}"
+        elif pm == "PARTIAL":
+            raise ValueError("A partial sale requires the first payment amount and method.")
 
         is_exchange = 1 if pm == "EXCHANGE" else 0
 
@@ -5313,7 +4940,8 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
                     alloc = line_subtotals[i]
                 allocated_discounts[i] = alloc
 
-        net_line_totals = [round(max(0.0, line_subtotals[i] - allocated_discounts[i]), 2) for i in range(len(gross_lines))]
+        allocated_discounts = allocate_discount(line_subtotals, discount_total)
+        net_line_totals = [money_amount(decimal_amount(line_subtotals[i]) - decimal_amount(allocated_discounts[i])) for i in range(len(gross_lines))]
 
 
 
@@ -5352,6 +4980,7 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             receipt_code = f"{receipt_seq:04d}" if receipt_seq < 10000 else str(receipt_seq)
 
         values_map = {
+            "sale_uid": uuid.uuid4().hex,
             "created_at": created_at,
             "payment_method": pm,
             "customer_name": str(customer_name or ""),
@@ -5387,6 +5016,7 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             "receipt_seq": receipt_seq,
             "receipt_code": receipt_code,
             "loyalty_benefit_id": int(applied_benefit["id"]) if applied_benefit else None,
+            "loyalty_benefit_uid": applied_benefit["benefit_uid"] if applied_benefit else None,
             "loyalty_discount_pct": float(loyalty_discount_pct if applied_benefit else 0.0),
             "loyalty_discount_amount": float(loyalty_discount_amount if applied_benefit else 0.0),
             "loyalty_points_redeemed": int(loyalty_points_redeemed),
@@ -5528,6 +5158,13 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
         si_info = _table_info(cur, "sale_items")
         si_cols = {row[1] for row in si_info}
 
+        resolved_lines = []
+        new_barcode_qty = {}
+        for line in cart_lines:
+            barcode = str(line.get("barcode") or "").strip()
+            if line.get("product_id") is None and line.get("is_quick") and barcode:
+                new_barcode_qty[barcode] = new_barcode_qty.get(barcode, 0) + int(line["qty"])
+
         for i, l in enumerate(cart_lines):
             price = float(l.get("price") or 0)
             qty = int(l.get("qty") or 0)
@@ -5539,16 +5176,36 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
 
             pid = l.get("product_id")
             if pid is None:
-                raise ValueError("Missing product_id in cart line")
+                if not l.get("is_quick"):
+                    raise ValueError("Missing product_id in cart line")
+                barcode = str(l.get("barcode") or "").strip()
+                product, _changed = _resolve_quick_product(
+                    cur, l.get("name"), l.get("original_price", price), barcode, new_barcode_qty.get(barcode, 0),
+                )
+                pid = product["id"]
 
             product_snapshot = cur.execute(
                 """
-                SELECT barcode, category, cost_price, supplier, brand, location
+                SELECT barcode, category, cost_price, supplier, brand, location, stock_qty, is_deleted
                 FROM products WHERE id = ? LIMIT 1
                 """,
                 (int(pid),),
             ).fetchone()
 
+            if not product_snapshot:
+                raise ValueError("A product in this cart no longer exists")
+            if int(product_snapshot["is_deleted"] or 0):
+                raise ValueError("A product in this cart has been archived")
+            if str(product_snapshot["category"] or "").strip().lower() != "quick":
+                before_stock = int(product_snapshot["stock_qty"] or 0)
+                if before_stock < qty:
+                    raise ValueError(f"Insufficient stock for {l.get('name') or 'an item'}")
+                after_stock = before_stock - qty
+                cur.execute("UPDATE products SET stock_qty=? WHERE id=?", (after_stock, int(pid)))
+                _record_inventory_movement_cur(cur, int(pid), -qty, before_stock, after_stock,
+                    movement_type="SALE", reason="Sale completed", reference_type="SALE", reference_id=str(sale_id))
+
+            resolved_lines.append({**l, "product_id": int(pid), "barcode": product_snapshot["barcode"]})
             values_map_si = {
                 "sale_id": sale_id,
                 "product_id": int(pid),
@@ -5603,7 +5260,23 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
                 params_si
             )
 
+        if request_id:
+            cur.execute("INSERT INTO checkout_requests(request_id,request_hash,sale_id,created_at,sale_uid) VALUES (?, ?, ?, ?, ?)", (request_id, request_hash, sale_id, created_at, values_map["sale_uid"]))
+        if sync_enabled:
+            for product_id in sorted({line["product_id"] for line in resolved_lines}):
+                snapshot = dict(cur.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone())
+                supabase_sync.enqueue_in_transaction(conn, device_id=sync_device, event_type="update", entity_type="product",
+                    entity_id=snapshot["barcode"], payload=snapshot)
+            sale_snapshot = dict(cur.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone())
+            item_snapshots = [dict(row) for row in cur.execute("SELECT * FROM sale_items WHERE sale_id=? ORDER BY id", (sale_id,))]
+            supabase_sync.enqueue_in_transaction(conn, device_id=sync_device, event_type="create", entity_type="sale",
+                entity_id=sale_id, payload={"sale_id": sale_id, "sale": sale_snapshot, "items": item_snapshots,
+                    "cart_lines": resolved_lines})
+            if customer_row:
+                supabase_sync.enqueue_customer_snapshot(conn, Path(DB_PATH).parent, customer_id)
         conn.commit()
+        if sync_enabled:
+            supabase_sync._WAKE_SYNC.set()
         return sale_id
 
     except Exception:
@@ -5613,6 +5286,20 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
     finally:
         if conn:
             conn.close()
+
+
+def checkout_result(request_id):
+    """Resolve an interrupted checkout without resubmitting its payment/cart."""
+    conn = get_conn()
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkout_requests'").fetchone():
+            return None
+        row = conn.execute("""SELECT s.id AS sale_id, s.receipt_code, s.is_voided
+            FROM checkout_requests cr LEFT JOIN sales s ON s.sale_uid=cr.sale_uid WHERE cr.request_id=?""",
+            (str(request_id),)).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 
 
 def get_sale_receipt_data(sale_id):
