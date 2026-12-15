@@ -1563,7 +1563,7 @@ class MaskPOS(tk.Tk):
                 self.toggle_sidebar()
         except Exception:
             pass
-        self.show_page("CashierPage")
+        self.show_page("CashierPage", warn_if_shift_closed=False)
 
     def _get_page(self, page_name: str):
         page = self.pages.get(page_name)
@@ -1766,12 +1766,13 @@ class MaskPOS(tk.Tk):
                 if icon_lbl: icon_lbl.configure(bg=UI.SIDEBAR, fg="#e5e7eb")
                 if text_lbl: text_lbl.configure(bg=UI.SIDEBAR, fg="#e5e7eb")
 
-    def show_page(self, page_name: str):
+    def show_page(self, page_name: str, *, warn_if_shift_closed=True):
         # Hard lock: Cash Register requires an open shift
         if page_name == "CashierPage":
             try:
                 if get_open_shift() is None:
-                    messagebox.showwarning("Shift required", "No shift is open. Open a shift first.")
+                    if warn_if_shift_closed:
+                        messagebox.showwarning("Shift required", "No shift is open. Open a shift first.")
                     page_name = "ShiftsPage"
             except Exception:
                 pass
