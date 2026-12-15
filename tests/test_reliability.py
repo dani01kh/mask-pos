@@ -101,6 +101,69 @@ class ReliabilityTests(unittest.TestCase):
         with closing(sqlite3.connect(logic.DB_PATH)) as conn:
             return conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
 
+    def test_normal_launch_reuses_saved_cloud_connection(self):
+        security.update_config(self.base, {"mode": "cloud"})
+        with (patch.object(backend, "supabase_emergency_enabled", return_value=True),
+              patch.object(backend, "_tk_choose_mode") as chooser,
+              patch.object(backend, "_start_cloud_sync_if_local") as start_sync,
+              patch.object(backend, "_start_periodic_backup_if_local")):
+            backend.backend_init(interactive=True, reuse_saved_connection=True)
+            chooser.assert_not_called()
+            start_sync.assert_called_once()
+            self.assertEqual(backend.connection_role(), "CLOUD")
+
+    def test_first_launch_and_host_still_choose_connection(self):
+        with (patch.object(backend, "supabase_emergency_enabled", return_value=False),
+              patch.object(backend, "_tk_choose_mode", return_value=("__cancel__", "", 8000)) as chooser):
+            for mode in ("", "host", "connect", "cloud"):
+                with self.subTest(mode=mode):
+                    chooser.reset_mock()
+                    security.update_config(self.base, {"mode": mode})
+                    with self.assertRaises(SystemExit) as cancelled:
+                        backend.backend_init(interactive=True, reuse_saved_connection=True)
+                    self.assertEqual(cancelled.exception.code, 0)
+                    chooser.assert_called_once()
+
+    def test_startup_returns_while_offsite_backup_is_waiting(self):
+        upload_started = threading.Event()
+        finish_upload = threading.Event()
+
+        def upload(_path):
+            upload_started.set()
+            return finish_upload.wait(5)
+
+        with (patch.object(backend, "_upload_backup_offsite", side_effect=upload),
+              patch.object(backend, "_BACKUP_STOP_EVENT", threading.Event()),
+              patch.object(backend, "_BACKUP_THREAD", None)):
+            startup = threading.Thread(target=backend._start_periodic_backup_if_local)
+            startup.start()
+            try:
+                self.assertTrue(upload_started.wait(3))
+                startup.join(1)
+                self.assertFalse(startup.is_alive(), "Opening the register is waiting on its backup upload")
+                self.assertTrue(backend._BACKUP_THREAD.is_alive())
+            finally:
+                backend._BACKUP_STOP_EVENT.set()
+                finish_upload.set()
+                startup.join(5)
+                if backend._BACKUP_THREAD is not None:
+                    backend._BACKUP_THREAD.join(5)
+
+    def test_receipt_social_links_save_only_valid_profiles(self):
+        self.assertEqual(backend.get_receipt_social_links(), {
+            "Instagram": "https://www.instagram.com/themaskwear/",
+            "Facebook": "https://www.facebook.com/themaskwear/",
+        })
+        instagram = "https://www.instagram.com/example_store/"
+        self.assertEqual(backend.set_receipt_social_links("@example_store", ""), {"Instagram": instagram})
+        with self.assertRaises(ValueError):
+            backend.set_receipt_social_links("@another_store", "https://facebook.com.example.test/page")
+        self.assertEqual(backend.get_receipt_social_links(), {"Instagram": instagram})
+        facebook = "https://www.facebook.com/profile.php?id=12345"
+        self.assertEqual(backend.set_receipt_social_links("", facebook), {"Facebook": facebook})
+        self.assertEqual(backend.set_receipt_social_links("", ""), {})
+        self.assertEqual(backend.get_receipt_social_links(), {})
+
     def test_auth_required_and_health_redacted(self):
         self.assertEqual(requests.get(self.url + "/products/list", timeout=5).status_code, 401)
         self.assertNotIn("db_path", requests.get(self.url + "/health", timeout=5).json())
@@ -386,6 +449,43 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(logic.cash_movement_totals_for_shift(next_shift)["cash_in_value"], 4.5)
         self.assertEqual(backend.list_partial_payments(), [])
         self.assertEqual(backend.list_partial_payments(include_settled=True)[0]["paid"], 7.50)
+        self.assertEqual(self.post("/partial-payments/reverse", {
+            "sale_uid": sale["sale_uid"], "payment_request_id": "settle-balance",
+        }).status_code, 400)
+
+    def test_undo_partial_payment_restores_balance_and_cash_once(self):
+        sale_id = backend.create_sale(
+            [{**self.cart()[0], "qty": 4, "line_total": 10}],
+            customer_name="Test Customer", customer_phone="+96170123456",
+            request_id="partial-sale-for-undo", partial_payment={"amount": 3, "method": "WHISH"},
+        )
+        uid = logic.get_sale_receipt_data(sale_id)[0]["sale_uid"]
+        backend.collect_partial_payment(uid, 2, "CASH", "other-payment")
+        account = backend.collect_partial_payment(uid, 5, "CASH", "wrong-customer")
+        self.assertEqual(account["remaining"], 0)
+        self.assertTrue(account["payments"][-1]["can_undo"])
+
+        wrong_receipt = self.post("/partial-payments/reverse", {
+            "sale_uid": "wrong-receipt", "payment_request_id": "wrong-customer",
+        })
+        self.assertEqual(wrong_receipt.status_code, 400)
+        payload = {"sale_uid": uid, "payment_request_id": "wrong-customer"}
+        with ThreadPoolExecutor(2) as pool:
+            first, retry = list(pool.map(lambda _: self.post("/partial-payments/reverse", payload), range(2)))
+        self.assertEqual((first.status_code, retry.status_code), (200, 200))
+        self.assertEqual(first.json(), retry.json())
+        account = first.json()["account"]
+        self.assertEqual((account["remaining"], account["paid"]), (5, 5))
+        self.assertIsNotNone(account["payments"][-1]["reversed_at"])
+        self.assertEqual(backend.list_partial_payments()[0], account)
+        shift = logic.get_open_shift()["id"]
+        self.assertEqual(logic.cash_movement_totals_for_shift(shift)["net_movement_value"], 2)
+
+        self.assertEqual(backend.collect_partial_payment(uid, 5, "CASH", "wrong-customer")["remaining"], 5)
+        logic.close_shift(shift, closing_cash=22)
+        logic.open_shift(20)
+        with self.assertRaisesRegex(ValueError, "open shift"):
+            backend.reverse_partial_payment(uid, "other-payment")
 
     def test_mixed_bundle_only_prices_complete_sets(self):
         from pos_offers import mixed_bundle_discounts

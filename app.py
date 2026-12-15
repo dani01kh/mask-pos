@@ -7,6 +7,7 @@ from tkinter import ttk, messagebox, simpledialog
 import os
 import sys
 import json
+import hashlib
 import shutil
 import copy
 import math
@@ -53,12 +54,15 @@ def _show_startup_message(title: str, message: str) -> None:
 def _acquire_single_instance() -> None:
     """Prevent two POS windows from using the same register DB at once."""
     global _SINGLE_INSTANCE_HANDLE
+    data_dir = Path(os.environ.get("MASKPOS_DATA_DIR") or BASE_DIR).resolve()
     if _SINGLE_INSTANCE_HANDLE is not None:
         return
     try:
         import ctypes
         kernel32 = ctypes.windll.kernel32
         mutex_name = "Global\\MaskPOS_Single_Register_Instance"
+        if data_dir != Path(BASE_DIR).resolve():
+            mutex_name += "_" + hashlib.sha256(os.fsencode(os.path.normcase(data_dir))).hexdigest()[:24]
         handle = kernel32.CreateMutexW(None, False, mutex_name)
         if not handle:
             raise OSError("CreateMutexW failed")
@@ -74,7 +78,7 @@ def _acquire_single_instance() -> None:
         pass
     try:
         import msvcrt
-        lock_path = os.path.join(BASE_DIR, "maskpos.lock")
+        lock_path = data_dir / "maskpos.lock"
         handle = open(lock_path, "a+b")
         handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
@@ -365,6 +369,8 @@ from backend import (
     set_store_name,
     get_store_subtitle,
     set_store_subtitle,
+    get_receipt_social_links,
+    set_receipt_social_links,
     get_return_exchange_days,
     set_return_exchange_days,
     get_lbp_per_usd,
@@ -385,7 +391,8 @@ from backend import (
     get_or_create_quick_product,
     check_register_checkout,
     get_register_prices, get_saved_offer_definitions, save_offer_definition,
-    list_partial_payments, collect_partial_payment,
+    list_partial_payments, collect_partial_payment, reverse_partial_payment,
+    resume_background_services,
     remove_seasonal_sale_item,
     clear_seasonal_sales,
     get_bundle_offers_enabled,
@@ -1421,10 +1428,11 @@ class MaskPOS(tk.Tk):
             pass
         self.bind_all("<Key>", self._global_key_handler)
         self.bind_all("<F11>", lambda _e: self.toggle_fullscreen())
-        self.bind_all("<Escape>", lambda _e: self.exit_fullscreen())
+        self.bind_all("<Escape>", self._on_escape)
 
         # crash recovery: prompt if a shift was left open
-        self.after(300, self._check_unclosed_shift)
+        if not os.environ.get("MASKPOS_UPDATE_NONCE"):
+            self.after(300, self._check_unclosed_shift)
 
         # auto-refresh UI (no manual Refresh needed)
         self.after(2500, self._ui_tick)
@@ -1528,7 +1536,6 @@ class MaskPOS(tk.Tk):
             "ReturnsPage": lambda: ReturnsPage(self.content_scroll_inner, cashier_page=self.cashier_page),
             "OffersPage": lambda: OffersPage(self.content_scroll_inner),
             "CustomersPage": lambda: CustomersPage(self.content_scroll_inner),
-            "PartialPaymentsPage": lambda: PartialPaymentsPage(self.content_scroll_inner),
             "SettingsPage": lambda: SettingsPage(self.content_scroll_inner),
             "AIAssistantPage": lambda: AIAssistantPage(self.content_scroll_inner),
             "InventoryToolsPage": lambda: InventoryToolsPage(self.content_scroll_inner),
@@ -1542,7 +1549,6 @@ class MaskPOS(tk.Tk):
             "ReturnsPage": "returns_page",
             "OffersPage": "offers_page",
             "CustomersPage": "customers_page",
-            "PartialPaymentsPage": "partial_payments_page",
             "SettingsPage": "settings_page",
             "AIAssistantPage": "ai_assistant_page",
             "InventoryToolsPage": "inventory_tools_page",
@@ -1615,7 +1621,6 @@ class MaskPOS(tk.Tk):
         items.insert(2, ("#", "Shift History", "ShiftHistoryPage"))
         items.insert(max(0, len(items) - 1), ("$", "Offers", "OffersPage"))
         items.insert(max(0, len(items) - 1), ("C", "Customers", "CustomersPage"))
-        items.insert(2, ("$", "Partial Payments", "PartialPaymentsPage"))
 
         for icon, label, page in items:
             btn = tk.Frame(
@@ -1812,8 +1817,6 @@ class MaskPOS(tk.Tk):
                 self.customers_page.refresh()
             except Exception:
                 pass
-        if page_name == "PartialPaymentsPage":
-            self.partial_payments_page.refresh()
         if page_name == "ReturnsPage":
             try:
                 self.returns_page.refresh_exchange_status()
@@ -2410,6 +2413,14 @@ class MaskPOS(tk.Tk):
         except Exception:
             pass
 
+    def _on_escape(self, event):
+        if event.widget.winfo_toplevel() is not self:
+            return
+        if self.exit_fullscreen() == "break":
+            return "break"
+        if self._active_page == "CashierPage":
+            return self._global_key_handler(event)
+
     def _global_key_handler(self, event):
         key = event.keysym
         ch = event.char or ""
@@ -2422,6 +2433,12 @@ class MaskPOS(tk.Tk):
             except Exception:
                 pass
             return "break"
+
+        if getattr(self, "_active_page", "") == "CashierPage" and self.cashier_page._partial_payments_visible():
+            if key == "Escape":
+                self.cashier_page.close_partial_payments()
+                return "break"
+            return
 
         if key.lower() == "z" and (int(getattr(event, "state", 0) or 0) & 0x4):
             if getattr(self, "_active_page", "") == "CashierPage":
@@ -2446,9 +2463,7 @@ class MaskPOS(tk.Tk):
                     self.cashier_page.set_line_discount()
                     return "break"
 
-                # Tab explicitly opens customer capture on the register. Keep
-                # normal Tab navigation inside customer/discount dialogs.
-                if key == "Tab" and w.winfo_toplevel() is self:
+                if key == "Tab" and w is self.cashier_page.scan_entry and self.cashier_page._stage == "cart":
                     try:
                         self.cashier_page.open_customer_shortcut()
                     except Exception:
@@ -2459,16 +2474,15 @@ class MaskPOS(tk.Tk):
                 # This is especially important for scan_entry: scanners type the
                 # barcode into the field and press Enter, so the global scan
                 # buffer must not process the same scan a second time.
-                if isinstance(w, tk.Entry):
-                    if hasattr(self.cashier_page, "scan_entry") and w is self.cashier_page.scan_entry:
-                        if key == "Escape":
-                            try:
-                                self.cashier_page.cancel_sale()
-                            except Exception:
-                                pass
-                        return
-                    elif key != "Escape":
-                        return
+                if key == "Escape":
+                    if self.cashier_page._stage in ("review", "cash"):
+                        self.cashier_page._hide_right_panels()
+                        return "break"
+                    self.cashier_page.cancel_sale()
+                    return "break"
+
+                if isinstance(w, (tk.Entry, ttk.Entry, ttk.Combobox)):
+                    return
 
                 if key in ("plus", "KP_Add"):
                     try:
@@ -2502,12 +2516,6 @@ class MaskPOS(tk.Tk):
                             pass
                         return "break"
 
-                if key == "Escape":
-                    try:
-                        self.cashier_page.cancel_sale()
-                    except Exception:
-                        pass
-                    return
         except Exception:
             pass
 
@@ -2606,6 +2614,7 @@ class CashierPage(tk.Frame):
         self._wheel_spinning = False
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
+        self._order_discount = None
         self._wheel_receipt_label = ""
         self.checkout_customer = None
         self.checkout_loyalty = None
@@ -2631,11 +2640,7 @@ class CashierPage(tk.Frame):
         self.refresh_cart()
         self._update_held_order_button()
         if self._recovered_cart:
-            self.after(350, lambda: messagebox.showinfo(
-                "Cart recovered",
-                "The unfinished cart from the previous session was restored.",
-                parent=self,
-            ))
+            self.cart_count_lbl.configure(text=f"{self.cart_count_lbl.cget('text')} · Cart recovered")
 
     def _load_cashier_recovery(self):
         try:
@@ -2650,6 +2655,7 @@ class CashierPage(tk.Frame):
             self._recovered_cart = bool(lines)
             self._wheel_prize_claimed = bool(active.get("wheel_prize_claimed", False))
             self._wheel_discount_pct = float(active.get("wheel_discount_pct") or 0.0)
+            self._order_discount = active.get("order_discount")
             self._wheel_receipt_label = str(active.get("wheel_receipt_label") or "")
             saved_customer = active.get("customer")
             self.checkout_customer = dict(saved_customer) if isinstance(saved_customer, dict) else None
@@ -2682,6 +2688,7 @@ class CashierPage(tk.Frame):
             "lines": copy.deepcopy(self.cart_lines) if include_active else [],
             "wheel_prize_claimed": bool(getattr(self, "_wheel_prize_claimed", False)) if include_active else False,
             "wheel_discount_pct": float(getattr(self, "_wheel_discount_pct", 0.0) or 0.0) if include_active else 0.0,
+            "order_discount": self._order_discount if include_active else None,
             "wheel_receipt_label": str(getattr(self, "_wheel_receipt_label", "") or "") if include_active else "",
             "customer": copy.deepcopy(getattr(self, "checkout_customer", None)) if include_active else None,
             "customer_skipped": bool(getattr(self, "_customer_skipped", False)) if include_active else False,
@@ -2729,7 +2736,7 @@ class CashierPage(tk.Frame):
         messagebox.showinfo(
             "Cash Register Shortcuts",
             "F1  Show this help\nF2  Find a product\nF3  Quick item\nF4  Discount\nCtrl+Z  Undo last cart change\n+ / -  Change selected quantity\n"
-            "Delete  Remove selected item\nTab  Add/find customer\nEnter  Continue checkout\nEscape  Cancel/back\n\n"
+            "Delete  Remove selected item\nTab from barcode field  Add/find customer\nEnter  Continue checkout\nEscape  Cancel/back\n\n"
             "Smart quantity: type 5* and press Enter, then scan the product.",
             parent=self,
         )
@@ -2931,7 +2938,7 @@ class CashierPage(tk.Frame):
         self.right_title_lbl = tk.Label(right.inner, text="Find Product", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT)
         self.right_title_lbl.pack(anchor="w")
 
-        # This stack will host: picker_frame (default), review_frame, cash_frame
+        # Panels for product search, checkout and customer balances.
         self.right_stack = tk.Frame(right.inner, bg=UI.CARD)
         self.right_stack.pack(fill="both", expand=True)
 
@@ -3007,6 +3014,7 @@ class CashierPage(tk.Frame):
         # Frames created later:
         self.review_frame = None
         self.cash_frame = None
+        self.partial_payments_panel = None
 
         self.refresh_picker()
         # --- Bottom action bar (pinned and bigger) ---
@@ -3047,14 +3055,18 @@ class CashierPage(tk.Frame):
         self._btn_clear_cart.pack(side="left", padx=(12, 0))
         self._btn_returns.pack(side="left", padx=(12, 0))
 
+        checkout_summary = tk.Frame(right_actions, bg=UI.CARD)
+        checkout_summary.pack(side="left", padx=(0, 12))
+        self.partial_payments_btn = GhostButton(checkout_summary, "Partial Payments", self.toggle_partial_payments)
+        self.partial_payments_btn.pack(side="left", padx=(0, 10))
         self.checkout_amount_lbl = tk.Label(
-            right_actions,
+            checkout_summary,
             text="$0.00",
             font=("Segoe UI", 11 if UI.COMPACT else 15, "bold"),
             bg=UI.CARD,
             fg=UI.TEXT,
         )
-        self.checkout_amount_lbl.pack(side="left", padx=(0, 12))
+        self.checkout_amount_lbl.pack(side="left")
 
         self.primary_action_btn = PrimaryButton(right_actions, "Checkout", self.checkout)
         try:
@@ -3063,29 +3075,23 @@ class CashierPage(tk.Frame):
             pass
         self.primary_action_btn.pack(side="right")
 
+        action_bar_wrapped = False
+
         def _wrap_action_bar(_evt=None):
-            try:
-                w = bar.winfo_width()
-                if w and w < 720:
-                    right_actions.pack_forget()
-                    left_actions.pack_forget()
-                    right_actions.pack(side="top", fill="x", expand=False, pady=(0, 8))
-                    left_actions.pack(side="top", fill="x", expand=True)
-                    self.checkout_amount_lbl.pack_configure(side="top", anchor="e", padx=(0, 0), pady=(0, 4 if UI.COMPACT else 8))
-                    self.primary_action_btn.pack_configure(side="top", fill="x")
-                    self._btn_line_disc.pack_configure(side="left", fill="x", expand=True)
-                    self._btn_clear_cart.pack_configure(side="left", fill="x", expand=True)
-                else:
-                    right_actions.pack_forget()
-                    left_actions.pack_forget()
-                    left_actions.pack(side="left", fill="x", expand=True)
-                    right_actions.pack(side="right")
-                    self.checkout_amount_lbl.pack_configure(side="left", anchor="center", padx=(0, 12), pady=0)
-                    self.primary_action_btn.pack_configure(side="right", fill="none")
-                    self._btn_line_disc.pack_configure(side="left", fill="none", expand=False)
-                    self._btn_clear_cart.pack_configure(side="left", fill="none", expand=False)
-            except Exception:
-                pass
+            nonlocal action_bar_wrapped
+            width = bar.winfo_width()
+            wrap = width < left_actions.winfo_reqwidth() + right_actions.winfo_reqwidth() + 12
+            if width <= 1 or wrap == action_bar_wrapped:
+                return
+            action_bar_wrapped = wrap
+            right_actions.pack_forget()
+            left_actions.pack_forget()
+            if wrap:
+                right_actions.pack(side="top", fill="x", pady=(0, 8))
+                left_actions.pack(side="top", fill="x")
+            else:
+                left_actions.pack(side="left", fill="x", expand=True)
+                right_actions.pack(side="right")
 
         bar.bind("<Configure>", _wrap_action_bar)
         _wrap_action_bar()
@@ -3117,9 +3123,13 @@ class CashierPage(tk.Frame):
                 if body_w and body_w < 860:
                     body.grid_columnconfigure(0, weight=1)
                     body.grid_columnconfigure(1, weight=0)
-                    body.grid_rowconfigure(0, weight=3)
-                    body.grid_rowconfigure(1, weight=2)
-                    left.grid_configure(row=0, column=0, sticky="nsew", padx=0, pady=(0, 8))
+                    cart_only = self._stage == "cart" and not self._partial_payments_visible()
+                    body.grid_rowconfigure(0, weight=3 if cart_only else 0)
+                    body.grid_rowconfigure(1, weight=2 if cart_only else 1)
+                    if cart_only:
+                        left.grid_configure(row=0, column=0, sticky="nsew", padx=0, pady=(0, 8))
+                    else:
+                        left.grid_remove()
                     right.grid_configure(row=1, column=0, sticky="nsew", padx=0, pady=0)
                 else:
                     body.grid_columnconfigure(0, weight=3)
@@ -3144,6 +3154,7 @@ class CashierPage(tk.Frame):
             except Exception:
                 return
 
+        self._relayout_register = _clamp_layout
         self.bind("<Configure>", _clamp_layout)
         try:
             self.master.bind("<Configure>", _clamp_layout)
@@ -3667,7 +3678,7 @@ class CashierPage(tk.Frame):
 
 
     def _begin_cart_add(self):
-        if getattr(self, "_stage", "cart") != "cart":
+        if self._stage != "cart" or self._partial_payments_visible():
             self._hide_right_panels()
         qty = self._pending_scan_qty
         self._pending_scan_qty = 1
@@ -4527,14 +4538,14 @@ class CashierPage(tk.Frame):
         self.cart_lines = []
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
+        self._order_discount = None
         self._wheel_receipt_label = ""
         self.checkout_customer = None
         self.checkout_loyalty = None
         self._customer_skipped = False
         self._checkout_loyalty_discount_amount = 0.0
+        self._hide_right_panels()
         self.refresh_cart()
-        self.refresh_picker()
-        self.scan_entry.focus()
 
     def _held_order_snapshot(self, label: str) -> dict:
         total = 0.0
@@ -4555,6 +4566,7 @@ class CashierPage(tk.Frame):
             "exchange_original_sale_id": getattr(self, "exchange_original_sale_id", None),
             "wheel_prize_claimed": bool(getattr(self, "_wheel_prize_claimed", False)),
             "wheel_discount_pct": float(getattr(self, "_wheel_discount_pct", 0.0) or 0.0),
+            "order_discount": self._order_discount,
             "wheel_receipt_label": str(getattr(self, "_wheel_receipt_label", "") or ""),
             "customer": copy.deepcopy(getattr(self, "checkout_customer", None)),
             "customer_skipped": bool(getattr(self, "_customer_skipped", False)),
@@ -4580,6 +4592,7 @@ class CashierPage(tk.Frame):
         self.cart_lines = []
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
+        self._order_discount = None
         self._wheel_receipt_label = ""
         self.checkout_customer = None
         self.checkout_loyalty = None
@@ -4666,6 +4679,7 @@ class CashierPage(tk.Frame):
             self._persist_exchange_credit()
             self._wheel_prize_claimed = bool(order.get("wheel_prize_claimed", False))
             self._wheel_discount_pct = float(order.get("wheel_discount_pct") or 0.0)
+            self._order_discount = order.get("order_discount")
             self._wheel_receipt_label = str(order.get("wheel_receipt_label") or "")
             saved_customer = order.get("customer")
             self.checkout_customer = dict(saved_customer) if isinstance(saved_customer, dict) else None
@@ -4798,11 +4812,7 @@ class CashierPage(tk.Frame):
             pass
 
     def advance_checkout_with_enter(self):
-        """Give Enter one predictable meaning throughout the register.
-
-        From the cart, Enter opens Review Sale and stops there. Enter never
-        opens customer capture; that requires an explicit button click.
-        """
+        """Run the current register action once."""
         if getattr(self, "_processing_sale", False):
             return
         self.invoke_primary_action()
@@ -4827,18 +4837,46 @@ class CashierPage(tk.Frame):
         if not messagebox.askyesno("Cancel sale", "Cancel the current sale and clear the cart?"):
             return
 
-        # Clear everything and return to the cart stage (not review).
         self.clear_cart()
-        try:
-            self._hide_right_panels()
-        except Exception:
-            pass
-        try:
-            self._set_stage("cart", "Checkout", self.checkout, enabled=False)
-        except Exception:
-            pass
+
+    def _partial_payments_visible(self):
+        panel = self.partial_payments_panel
+        return panel is not None and panel.winfo_manager() == "place"
+
+    def toggle_partial_payments(self):
+        if self._partial_payments_visible():
+            self.close_partial_payments()
+            return
+        if self._processing_sale:
+            return
+        if self.partial_payments_panel is None:
+            self.partial_payments_panel = PartialPaymentsPanel(self.right_stack, self.close_partial_payments)
+        panel = self.partial_payments_panel
+        self._register_panel_title = self.right_title_lbl.cget("text")
+        self._register_panel_focus = self.focus_get()
+        self.right_title_lbl.configure(text="Partial Payments")
+        panel.place(x=0, y=0, relwidth=1, relheight=1)
+        panel.lift()
+        self.after_idle(self._relayout_register)
+        self._apply_primary_state()
+        panel.refresh()
+        panel.query.focus_set()
+
+    def close_partial_payments(self):
+        if not self._partial_payments_visible():
+            return
+        self.partial_payments_panel.place_forget()
+        self.after_idle(self._relayout_register)
+        self.right_title_lbl.configure(text=self._register_panel_title)
+        self._apply_primary_state()
+        previous_focus = self._register_panel_focus
+        if previous_focus is not None and previous_focus.winfo_exists() and previous_focus.winfo_viewable():
+            previous_focus.focus_set()
+        else:
+            self.scan_entry.focus_set()
 
     def _hide_right_panels(self):
+        self.close_partial_payments()
         try:
             if self.review_frame is not None:
                 self.review_frame.destroy()
@@ -5007,6 +5045,110 @@ class CashierPage(tk.Frame):
         if outcome in ("saved", "skip") and stage == "review":
             self._show_review_panel()
 
+    def _compute_sale_lines(self):
+        sale_lines = []
+        for l in self.cart_lines:
+            # Add a clear sale label on the RECEIPT (without changing product catalog name)
+            nm = l.get("name")
+            try:
+                if bool(l.get("sale_applied", False)) and float(l.get("sale_pct") or 0) > 0:
+                    nm = f"{nm} (SALE -{float(l.get('sale_pct') or 0):.0f}%)"
+            except Exception:
+                pass
+            try:
+                if bool(l.get("bundle_offer_applied", False)):
+                    oq = int(l.get("bundle_offer_qty") or 0)
+                    op = float(l.get("bundle_offer_price") or 0.0)
+                    if oq >= 2 and op > 0:
+                        nm = f"{nm} (OFFER {oq}/{money(op)})"
+            except Exception:
+                pass
+
+            sale_lines.append({
+                "product_id": l.get("product_id"),
+                "barcode": str(l.get("barcode") or ""),
+                "catalog_group": l.get("catalog_group"),
+                "name": nm,
+                "price": float(l.get("price") or 0),
+                "original_price": float(l.get("original_price", l.get("price", 0)) or 0),
+                "qty": int(l.get("qty") or 0),
+                "discount_pct": float(l.get("discount_pct") or 0),
+                "line_total": float(l.get("line_total") or 0),
+                "is_quick": bool(l.get("is_quick", False)),
+            })
+
+        mode, value = self._order_discount or ("PCT", self._wheel_discount_pct)
+        pct = max(0.0, min(100.0, value)) if mode == "PCT" else 0.0
+        amt = max(0.0, value) if mode == "AMT" else 0.0
+
+        # Apply AFTER line discounts
+        base_totals = [float(x.get("line_total") or 0) for x in sale_lines]
+        base_sum = sum(base_totals)
+
+        apply_factor = None
+        if base_sum > 0:
+            if mode == "AMT":
+                if amt > 0.0:
+                    if amt > base_sum:
+                        amt = base_sum
+                    apply_factor = (base_sum - amt) / base_sum
+            else:
+                # default PCT
+                if pct > 0.0:
+                    apply_factor = 1.0 - pct / 100.0
+
+        if apply_factor is not None:
+            target_total = min(base_sum, whole_money_round_up(base_sum * apply_factor))
+            discounts = allocate_discount(base_totals, money_amount(base_sum - target_total))
+            for line, discount in zip(sale_lines, discounts):
+                line["line_total"] = money_amount(decimal_amount(line["line_total"]) - decimal_amount(discount))
+
+        # Loyalty is applied after all item and manual/order offers. Its
+        # exact amount is saved separately for receipts and analytics.
+        self._checkout_loyalty_discount_amount = 0.0
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
+        active = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
+        loyalty_pct = max(0.0, min(100.0, float(row_get(active, "discount_pct", 0) or 0.0)))
+        loyalty_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
+        if active and loyalty_pct > 0.0 and loyalty_base > 0.0:
+            loyalty_target = whole_money_round_up(loyalty_base * (1.0 - loyalty_pct / 100.0))
+            loyalty_target = max(0.0, min(loyalty_base, loyalty_target))
+            self._checkout_loyalty_discount_amount = round(loyalty_base - loyalty_target, 2)
+            running = 0.0
+            source = [float(x.get("line_total") or 0.0) for x in sale_lines]
+            for i, ln in enumerate(sale_lines):
+                if i == len(sale_lines) - 1:
+                    ln["line_total"] = round(max(0.0, loyalty_target - running), 2)
+                else:
+                    ln["line_total"] = round(loyalty_target * (source[i] / loyalty_base), 2)
+                    running += ln["line_total"]
+
+        loyalty_state = getattr(self, "checkout_loyalty", None) or {}
+        point_program = loyalty_state.get("program") or {}
+        point_state = loyalty_state.get("points") or {}
+        if (not active and getattr(self, "_checkout_use_points", False)
+                and int(row_get(point_program, "enrollment_enabled", 0) or 0)
+                and str(row_get(point_program, "program_type", "") or "").upper() == "POINTS"):
+            required = int(row_get(point_program, "points_threshold", 0) or 0)
+            balance = int(row_get(point_state, "balance", 0) or 0)
+            reward_pct = max(0.0, min(100.0, float(row_get(point_program, "points_reward_value", 0) or 0.0)))
+            point_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
+            if required > 0 and balance >= required and reward_pct > 0 and point_base > 0:
+                point_target = whole_money_round_up(point_base * (1.0 - reward_pct / 100.0))
+                point_target = max(0.0, min(point_base, point_target))
+                self._checkout_points_redeemed = required
+                self._checkout_points_discount_amount = round(point_base - point_target, 2)
+                running = 0.0
+                source = [float(x.get("line_total") or 0.0) for x in sale_lines]
+                for i, ln in enumerate(sale_lines):
+                    if i == len(sale_lines) - 1:
+                        ln["line_total"] = round(max(0.0, point_target - running), 2)
+                    else:
+                        ln["line_total"] = round(point_target * (source[i] / point_base), 2)
+                        running += ln["line_total"]
+        return sale_lines
+
     def _show_review_panel(self):
         if not self.cart_lines:
             messagebox.showinfo("Empty", "Cart is empty.")
@@ -5164,7 +5306,7 @@ class CashierPage(tk.Frame):
             customer_status.set("No customer history or loyalty reward will be linked.")
         else:
             customer_text.set("No customer selected")
-            customer_status.set("Optional: press Tab or Customer to link this sale. Leave blank to skip.")
+            customer_status.set("Use Customer to link this sale and apply available rewards.")
 
         review_table = tk.Frame(rf, bg=UI.CARD, highlightthickness=1, highlightbackground=UI.BORDER)
         review_table.pack(fill="both", expand=True, pady=(12, 12))
@@ -5186,13 +5328,6 @@ class CashierPage(tk.Frame):
         self.review_tree.pack(fill="both", expand=True)
         self.review_tree.bind("<Double-1>", lambda e: set_line_disc_selected())
 
-        self.order_disc_var = tk.DoubleVar(value=float(getattr(self, "_wheel_discount_pct", 0.0) or 0.0))
-
-        # Total discount mode:
-        # - PCT: percentage off the (already line-discounted) subtotal
-        # - AMT: fixed amount removed from the (already line-discounted) subtotal
-        self.order_disc_mode_var = tk.StringVar(value="PCT")
-        self.order_disc_amt_var = tk.DoubleVar(value=0.0)
         self.review_total_var = tk.StringVar(value="Total: $0.00")
         tk.Label(rf, textvariable=self.review_total_var, font=("Segoe UI", 18, "bold"), bg=UI.CARD,
                  fg=UI.TEXT).pack(anchor="w", pady=(0, 8))
@@ -5204,128 +5339,13 @@ class CashierPage(tk.Frame):
         tk.Label(rf, textvariable=self.review_due_var, font=("Segoe UI", 14, "bold"), bg=UI.CARD,
                  fg=UI.TEXT).pack(anchor="w", pady=(0, 10))
 
-        def compute_sale_lines():
-            sale_lines = []
-            for l in self.cart_lines:
-                # Add a clear sale label on the RECEIPT (without changing product catalog name)
-                nm = l.get("name")
-                try:
-                    if bool(l.get("sale_applied", False)) and float(l.get("sale_pct") or 0) > 0:
-                        nm = f"{nm} (SALE -{float(l.get('sale_pct') or 0):.0f}%)"
-                except Exception:
-                    pass
-                try:
-                    if bool(l.get("bundle_offer_applied", False)):
-                        oq = int(l.get("bundle_offer_qty") or 0)
-                        op = float(l.get("bundle_offer_price") or 0.0)
-                        if oq >= 2 and op > 0:
-                            nm = f"{nm} (OFFER {oq}/{money(op)})"
-                except Exception:
-                    pass
-
-                sale_lines.append({
-                    "product_id": l.get("product_id"),
-                    "barcode": str(l.get("barcode") or ""),
-                    "catalog_group": l.get("catalog_group"),
-                    "name": nm,
-                    "price": float(l.get("price") or 0),
-                    "original_price": float(l.get("original_price", l.get("price", 0)) or 0),
-                    "qty": int(l.get("qty") or 0),
-                    "discount_pct": float(l.get("discount_pct") or 0),
-                    "line_total": float(l.get("line_total") or 0),
-                    "is_quick": bool(l.get("is_quick", False)),
-                })
-
-            mode = "PCT"
-            try:
-                mode = str(self.order_disc_mode_var.get() if hasattr(self, "order_disc_mode_var") else "PCT").upper()
-            except Exception:
-                mode = "PCT"
-
-            pct = max(0.0, min(100.0, float(self.order_disc_var.get() or 0)))
-            amt = 0.0
-            try:
-                amt = float(self.order_disc_amt_var.get() if hasattr(self, "order_disc_amt_var") else 0.0) or 0.0
-            except Exception:
-                amt = 0.0
-            if amt < 0:
-                amt = 0.0
-
-            # Apply AFTER line discounts
-            base_totals = [float(x.get("line_total") or 0) for x in sale_lines]
-            base_sum = sum(base_totals)
-
-            apply_factor = None
-            if base_sum > 0:
-                if mode == "AMT":
-                    if amt > 0.0:
-                        if amt > base_sum:
-                            amt = base_sum
-                        apply_factor = (base_sum - amt) / base_sum
-                else:
-                    # default PCT
-                    if pct > 0.0:
-                        apply_factor = 1.0 - pct / 100.0
-
-            if apply_factor is not None:
-                target_total = min(base_sum, whole_money_round_up(base_sum * apply_factor))
-                discounts = allocate_discount(base_totals, money_amount(base_sum - target_total))
-                for line, discount in zip(sale_lines, discounts):
-                    line["line_total"] = money_amount(decimal_amount(line["line_total"]) - decimal_amount(discount))
-
-            # Loyalty is applied after all item and manual/order offers. Its
-            # exact amount is saved separately for receipts and analytics.
-            self._checkout_loyalty_discount_amount = 0.0
-            self._checkout_points_redeemed = 0
-            self._checkout_points_discount_amount = 0.0
-            active = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
-            loyalty_pct = max(0.0, min(100.0, float(row_get(active, "discount_pct", 0) or 0.0)))
-            loyalty_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
-            if active and loyalty_pct > 0.0 and loyalty_base > 0.0:
-                loyalty_target = whole_money_round_up(loyalty_base * (1.0 - loyalty_pct / 100.0))
-                loyalty_target = max(0.0, min(loyalty_base, loyalty_target))
-                self._checkout_loyalty_discount_amount = round(loyalty_base - loyalty_target, 2)
-                running = 0.0
-                source = [float(x.get("line_total") or 0.0) for x in sale_lines]
-                for i, ln in enumerate(sale_lines):
-                    if i == len(sale_lines) - 1:
-                        ln["line_total"] = round(max(0.0, loyalty_target - running), 2)
-                    else:
-                        ln["line_total"] = round(loyalty_target * (source[i] / loyalty_base), 2)
-                        running += ln["line_total"]
-
-            loyalty_state = getattr(self, "checkout_loyalty", None) or {}
-            point_program = loyalty_state.get("program") or {}
-            point_state = loyalty_state.get("points") or {}
-            if (not active and getattr(self, "_checkout_use_points", False)
-                    and int(row_get(point_program, "enrollment_enabled", 0) or 0)
-                    and str(row_get(point_program, "program_type", "") or "").upper() == "POINTS"):
-                required = int(row_get(point_program, "points_threshold", 0) or 0)
-                balance = int(row_get(point_state, "balance", 0) or 0)
-                reward_pct = max(0.0, min(100.0, float(row_get(point_program, "points_reward_value", 0) or 0.0)))
-                point_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
-                if required > 0 and balance >= required and reward_pct > 0 and point_base > 0:
-                    point_target = whole_money_round_up(point_base * (1.0 - reward_pct / 100.0))
-                    point_target = max(0.0, min(point_base, point_target))
-                    self._checkout_points_redeemed = required
-                    self._checkout_points_discount_amount = round(point_base - point_target, 2)
-                    running = 0.0
-                    source = [float(x.get("line_total") or 0.0) for x in sale_lines]
-                    for i, ln in enumerate(sale_lines):
-                        if i == len(sale_lines) - 1:
-                            ln["line_total"] = round(max(0.0, point_target - running), 2)
-                        else:
-                            ln["line_total"] = round(point_target * (source[i] / point_base), 2)
-                            running += ln["line_total"]
-            return sale_lines
-
         def refresh_review():
             try:
                 self.review_tree.delete(*self.review_tree.get_children())
             except Exception:
                 pass
 
-            sale_lines = compute_sale_lines()
+            sale_lines = self._compute_sale_lines()
             if not sale_lines:
                 return
             total = 0.0
@@ -5407,11 +5427,8 @@ class CashierPage(tk.Frame):
             tk.Label(c.inner, text="Applies after line discounts.", font=UI.FONT_MD, bg=UI.CARD, fg="#334155").pack(
                 anchor="w", pady=(6, 12))
 
-            mode_var = tk.StringVar()
-            try:
-                mode_var.set(str(self.order_disc_mode_var.get() or "PCT").upper())
-            except Exception:
-                mode_var.set("PCT")
+            saved_mode, saved_value = self._order_discount or ("PCT", self._wheel_discount_pct)
+            mode_var = tk.StringVar(value=saved_mode)
 
             # Mode selector
             modes = tk.Frame(c.inner, bg=UI.CARD)
@@ -5430,59 +5447,31 @@ class CashierPage(tk.Frame):
             e.pack(anchor="w", pady=(0, 14))
 
             def _sync_entry():
-                m = str(mode_var.get() or "PCT").upper()
-                if m == "AMT":
-                    hint_var.set("Enter amount to remove from the total (example: 10.00)")
-                    try:
-                        e.delete(0, tk.END)
-                        e.insert(0, str(float(self.order_disc_amt_var.get() or 0)))
-                    except Exception:
-                        pass
-                else:
-                    hint_var.set("Enter percent off the total (0 to 100)")
-                    try:
-                        e.delete(0, tk.END)
-                        e.insert(0, str(float(self.order_disc_var.get() or 0)))
-                    except Exception:
-                        pass
-                try:
-                    e.focus()
-                    e.select_range(0, tk.END)
-                except Exception:
-                    pass
+                mode = mode_var.get()
+                hint_var.set("Enter amount to remove from the total" if mode == "AMT" else "Enter percent off the total (0 to 100)")
+                e.delete(0, tk.END)
+                e.insert(0, str(saved_value if mode == saved_mode else 0.0))
+                e.focus_set()
+                e.select_range(0, tk.END)
 
             def apply():
-                m = str(mode_var.get() or "PCT").upper()
+                mode = mode_var.get()
                 try:
-                    val = float(e.get().strip() or "0")
-                except Exception:
-                    messagebox.showerror("Invalid", "Discount must be a number.")
+                    value = float(e.get().strip() or "0")
+                    if not math.isfinite(value):
+                        raise ValueError()
+                except ValueError:
+                    messagebox.showerror("Invalid discount", "Enter a valid discount.", parent=win)
                     return
-
-                if m == "AMT":
-                    if val < 0:
-                        val = 0.0
-                    self.order_disc_mode_var.set("AMT")
-                    self.order_disc_amt_var.set(val)
-                    # Keep pct at 0 when using amount mode
-                    self.order_disc_var.set(0.0)
-                else:
-                    val = max(0.0, min(100.0, val))
-                    self.order_disc_mode_var.set("PCT")
-                    self.order_disc_var.set(val)
-                    # Keep amount at 0 when using percent mode
-                    self.order_disc_amt_var.set(0.0)
-
+                value = max(0.0, value)
+                self._order_discount = (mode, min(100.0, value) if mode == "PCT" else value)
+                self._save_cashier_recovery()
                 refresh_review()
                 win.destroy()
 
             def clear_all():
-                try:
-                    self.order_disc_var.set(0.0)
-                    self.order_disc_amt_var.set(0.0)
-                    self.order_disc_mode_var.set("PCT")
-                except Exception:
-                    pass
+                self._order_discount = ("PCT", 0.0)
+                self._save_cashier_recovery()
                 refresh_review()
                 win.destroy()
 
@@ -5494,28 +5483,6 @@ class CashierPage(tk.Frame):
             GhostButton(btns, "Cancel", win.destroy).pack(side="right")
             GhostButton(btns, "Clear", clear_all).pack(side="right", padx=(0, 10))
             PrimaryButton(btns, "Apply", apply).pack(side="right", padx=(0, 10))
-
-        def proceed():
-            previous_totals = [line["line_total"] for line in self.cart_lines]
-            self.refresh_cart()
-            if not self._offers_ready:
-                messagebox.showwarning("Checkout", "Prices and offers could not be refreshed. Try again when connected.", parent=self)
-                return
-            if previous_totals != [line["line_total"] for line in self.cart_lines]:
-                refresh_review()
-                messagebox.showinfo("Prices updated", "Review the updated prices before proceeding.", parent=self)
-                return
-            sale_lines = compute_sale_lines()
-            if not sale_lines:
-                return
-            request_id = uuid.uuid4().hex
-            try:
-                extended = any(line.get("catalog_group") or not line.get("product_id") for line in sale_lines)
-                check_register_checkout(request_id, extended=extended)
-            except RuntimeError as exc:
-                messagebox.showerror("Checkout", str(exc), parent=self)
-                return
-            self._show_cash_panel(sale_lines, request_id)
 
         controls_left = tk.Frame(top_actions, bg=UI.CARD)
         controls_left.pack(side="left", fill="x", expand=True)
@@ -5547,7 +5514,7 @@ class CashierPage(tk.Frame):
 
         # Use the fixed bottom-right primary action button (same position always)
         try:
-            self._set_stage("review", "Proceed", proceed, enabled=True)
+            self._set_stage("review", "Continue to Payment", lambda: self.checkout(refresh_review), enabled=True)
         except Exception:
             pass
 
@@ -5572,11 +5539,12 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
 
-        self.cash_frame = tk.Frame(self.right_stack, bg=UI.CARD)
+        self.cash_frame = VScrollableFrame(self.right_stack, bg=UI.CARD)
         self.cash_frame.pack(fill="both", expand=True)
+        payment = self.cash_frame.inner
 
         try:
-            self.right_title_lbl.configure(text="Checkout")
+            self.right_title_lbl.configure(text="Payment")
         except Exception:
             pass
 
@@ -5594,8 +5562,11 @@ class CashierPage(tk.Frame):
 
         payment_method_var = tk.StringVar(value=("EXCHANGE" if due <= 0.005 else "CASH"))
 
-        tk.Label(self.cash_frame, text=f"Subtotal: {money(total)}", font=("Segoe UI", 14, "bold"), bg=UI.CARD,
-                 fg=UI.TEXT).pack(anchor="w", pady=(8, 2))
+        actions = tk.Frame(payment, bg=UI.CARD)
+        actions.pack(fill="x", pady=(0, 8))
+        GhostButton(actions, "Back to Items", self._hide_right_panels).pack(side="left")
+        GhostButton(actions, "Customer & Discounts", self._show_review_panel).pack(side="left", padx=(8, 0))
+
         loyalty_amount = float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0)
         active_loyalty = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
         if loyalty_amount > 0.005:
@@ -5614,13 +5585,27 @@ class CashierPage(tk.Frame):
             ).pack(anchor="w", pady=(0, 2))
         if applied_credit > 0:
             credit_label = "Bon credit" if getattr(self, "exchange_bon_codes", []) else "Exchange credit"
-            tk.Label(self.cash_frame, text=f"{credit_label}: -{money(applied_credit)}", font=UI.FONT_MD, bg=UI.CARD,
+            tk.Label(payment, text=f"{credit_label}: -{money(applied_credit)}", font=UI.FONT_MD, bg=UI.CARD,
                      fg=UI.MUTED).pack(anchor="w", pady=(0, 2))
-        tk.Label(self.cash_frame, text=f"Amount due: {money(due)}", font=("Segoe UI", 20, "bold"), bg=UI.CARD,
+        tk.Label(payment, text=f"Amount due: {money(due)}", font=("Segoe UI", 20, "bold"), bg=UI.CARD,
                  fg=UI.TEXT).pack(anchor="w", pady=(0, 12))
 
-        tk.Label(self.cash_frame, text="Payment method", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT_SOFT).pack(anchor="w", pady=(0, 4))
-        method_row = tk.Frame(self.cash_frame, bg=UI.CARD)
+        payment_form = tk.Frame(payment, bg=UI.CARD)
+        payment_form.pack(fill="x")
+        payment_form.columnconfigure(0, weight=1)
+        method_box = tk.Frame(payment_form, bg=UI.CARD)
+        method_box.grid(row=0, column=0, sticky="new")
+        payment_fields = tk.Frame(payment_form, bg=UI.CARD)
+        payment_fields.grid(row=1, column=0, sticky="new")
+
+        def layout_payment_form(event):
+            wide = event.width >= 540
+            payment_form.columnconfigure(1, weight=int(wide))
+            payment_fields.grid_configure(row=0 if wide else 1, column=1 if wide else 0, padx=(12 if wide else 0, 0))
+
+        payment_form.bind("<Configure>", layout_payment_form)
+        tk.Label(method_box, text="Payment method", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT_SOFT).pack(anchor="w", pady=(0, 4))
+        method_row = tk.Frame(method_box, bg=UI.CARD)
         method_row.pack(anchor="w", fill="x", pady=(0, 10))
         payment_methods = [
             ("Cash", "CASH"),
@@ -5630,8 +5615,9 @@ class CashierPage(tk.Frame):
             ("Cash + Card", "CASH_CARD"),
             ("Partial payment", "PARTIAL"),
         ]
-        for idx, (label, value) in enumerate(payment_methods):
-            tk.Radiobutton(
+        method_buttons = []
+        for label, value in payment_methods:
+            button = tk.Radiobutton(
                 method_row,
                 text=label,
                 variable=payment_method_var,
@@ -5640,21 +5626,32 @@ class CashierPage(tk.Frame):
                 fg=UI.TEXT,
                 selectcolor=UI.CARD,
                 activebackground=UI.CARD,
-                command=lambda: _update_payment_method_state(),
-            ).grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 14), pady=(0, 4))
+            )
+            method_buttons.append(button)
+
+        def layout_methods(_event=None):
+            wide_width = sum(max(button.winfo_reqwidth() for button in method_buttons[col::3]) + 8 for col in range(3))
+            columns = 3 if method_row.winfo_width() >= wide_width else 2
+            for index, button in enumerate(method_buttons):
+                button.grid(row=index // columns, column=index % columns, sticky="w", padx=(0, 8), pady=(0, 4))
+
+        method_row.bind("<Configure>", layout_methods)
+        layout_methods()
 
         partial_tender = tk.StringVar(value="Cash")
         tender_choices = {"Cash": "CASH", "Whish": "WHISH", "Card": "CREDIT_CARD"}
-        partial_row = tk.Frame(self.cash_frame, bg=UI.CARD)
+        partial_row = tk.Frame(payment_fields, bg=UI.CARD)
         ttk.Combobox(partial_row, textvariable=partial_tender, values=list(tender_choices),
                      width=12, state="readonly").pack(side="left")
         tk.Label(partial_row, text="First payment method", bg=UI.CARD).pack(side="left", padx=8)
 
-        cash_lbl = tk.Label(self.cash_frame, text="Cash received", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT_SOFT)
+        cash_lbl = tk.Label(payment_fields, text="Cash received", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT_SOFT)
         cash_lbl.pack(anchor="w")
-        cash_e = tk.Entry(self.cash_frame, font=("Segoe UI", 16), width=14)
+        cash_input = tk.Frame(payment_fields, bg=UI.CARD)
+        cash_input.pack(fill="x", pady=(6, 10))
+        cash_e = tk.Entry(cash_input, font=("Segoe UI", 16), width=12)
         UI.style_entry(cash_e, bg=UI.SURFACE)
-        cash_e.pack(anchor="w", pady=(6, 10), ipady=6)
+        cash_e.pack(side="left", ipady=6)
         try:
             cash_e.insert(0, f"{due:.2f}")
             cash_e.select_range(0, tk.END)
@@ -5663,14 +5660,14 @@ class CashierPage(tk.Frame):
         cash_e.focus()
 
         change_var = tk.StringVar(value="Change: $0.00")
-        tk.Label(self.cash_frame, textvariable=change_var, font=("Segoe UI", 14, "bold"), bg=UI.CARD,
+        tk.Label(payment_fields, textvariable=change_var, font=("Segoe UI", 14, "bold"), bg=UI.CARD,
                  fg=UI.SUCCESS).pack(anchor="w", pady=(4, 6))
 
         split_balance_var = tk.StringVar(value="")
-        tk.Label(self.cash_frame, textvariable=split_balance_var, font=UI.FONT_MD, bg=UI.CARD,
+        tk.Label(payment_fields, textvariable=split_balance_var, font=UI.FONT_MD, bg=UI.CARD,
                  fg=UI.TEXT_SOFT).pack(anchor="w", pady=(0, 4))
 
-        status_label = tk.Label(self.cash_frame, text="", font=UI.FONT_SM, bg=UI.CARD, fg=UI.PRIMARY)
+        status_label = tk.Label(payment, text="", font=UI.FONT_SM, bg=UI.CARD, fg=UI.PRIMARY)
         status_label.pack(anchor="w", pady=(6, 0))
 
         def _entry_amount():
@@ -5687,12 +5684,21 @@ class CashierPage(tk.Frame):
             except Exception:
                 pass
 
+        def set_exact_cash():
+            _set_entry_amount(due)
+            calc_change()
+            cash_e.focus_set()
+            cash_e.select_range(0, tk.END)
+
+        exact_cash = GhostButton(cash_input, "Exact Cash", set_exact_cash)
+
         def _split_label(pm: str) -> str:
             return "Whish" if pm == "CASH_WHISH" else "Credit Card"
 
         def _update_payment_method_state():
             pm = str(payment_method_var.get() or "CASH").upper()
             partial_row.pack_forget()
+            exact_cash.pack_forget()
             if pm == "PARTIAL" and due > 0.005:
                 partial_row.pack(anchor="w", before=cash_lbl, pady=(0, 8))
                 cash_lbl.configure(text="Pay today")
@@ -5717,9 +5723,12 @@ class CashierPage(tk.Frame):
                 try:
                     cash_e.configure(state="normal")
                     cash_lbl.configure(text="Cash received")
+                    exact_cash.pack(side="left", padx=(8, 0))
                 except Exception:
                     pass
                 split_balance_var.set("")
+                cash_e.focus_set()
+                cash_e.select_range(0, tk.END)
                 calc_change()
                 return
             if pm in ("CASH_WHISH", "CASH_CARD"):
@@ -6034,6 +6043,7 @@ class CashierPage(tk.Frame):
                 self._undo_stack.clear()
                 self._wheel_prize_claimed = False
                 self._wheel_discount_pct = 0.0
+                self._order_discount = None
                 self._wheel_receipt_label = ""
                 self.checkout_customer = None
                 self.checkout_loyalty = None
@@ -6065,6 +6075,7 @@ class CashierPage(tk.Frame):
                     self._undo_stack.clear()
                     self._wheel_prize_claimed = False
                     self._wheel_discount_pct = 0.0
+                    self._order_discount = None
                     self._wheel_receipt_label = ""
                     self.checkout_customer = None
                     self.checkout_loyalty = None
@@ -6093,13 +6104,6 @@ class CashierPage(tk.Frame):
                 self._apply_primary_state()
                 status_label.config(text="")
 
-        # Bottom row inside the cash panel: keep Back here, but use the FIXED primary action button for completing the sale
-        bottom = tk.Frame(self.cash_frame, bg=UI.CARD)
-        bottom.pack(side="bottom", fill="x", pady=(6, 0))
-
-        GhostButton(bottom, "Back", self._show_review_panel).pack(side="left")
-
-        # Fixed bottom-right primary action (same position as Checkout/Proceed)
         try:
             can_complete = True
             if connection_role() == "JOIN" and not self._connected:
@@ -6108,8 +6112,12 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
 
-        cash_e.bind("<Return>", lambda e: complete())
-        cash_e.bind("<KP_Enter>", lambda e: complete())
+        def complete_from_entry(_event):
+            self.invoke_primary_action()
+            return "break"
+
+        cash_e.bind("<Return>", complete_from_entry)
+        cash_e.bind("<KP_Enter>", complete_from_entry)
 
     def _select_gift_items(self, items):
         """Prompt user with a dialog to select which items and what quantities to include in the gift receipt.
@@ -6391,12 +6399,27 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
 
-    def checkout(self):
+    def checkout(self, refresh_review=None):
+        if not self.cart_lines or self._processing_sale or self._partial_payments_visible():
+            return
+        previous_totals = [line["line_total"] for line in self.cart_lines]
         self.refresh_cart()
         if not self._offers_ready:
             messagebox.showwarning("Checkout", "Prices and offers could not be refreshed. Try checkout again when connected.", parent=self)
             return
-        self._show_review_panel()
+        if refresh_review and previous_totals != [line["line_total"] for line in self.cart_lines]:
+            refresh_review()
+            messagebox.showinfo("Prices updated", "Review the updated prices before proceeding.", parent=self)
+            return
+        sale_lines = self._compute_sale_lines()
+        request_id = uuid.uuid4().hex
+        try:
+            extended = any(line.get("catalog_group") or not line.get("product_id") for line in sale_lines)
+            check_register_checkout(request_id, extended=extended)
+        except RuntimeError as exc:
+            messagebox.showerror("Checkout", str(exc), parent=self)
+            return
+        self._show_cash_panel(sale_lines, request_id)
 
     def set_connection_state(self, connected: bool):
         """Called by main app when JOIN connection changes."""
@@ -6419,7 +6442,10 @@ class CashierPage(tk.Frame):
 
     def _set_stage(self, stage: str, label: str, cmd, enabled: bool = True):
         """Update the fixed bottom-right primary action button."""
+        stage_changed = self._stage != stage
         self._stage = stage
+        if stage_changed:
+            self.after_idle(self._relayout_register)
         self._primary_label = label
         self._primary_cmd = cmd
         self._primary_enabled_requested = bool(enabled)
@@ -6448,7 +6474,7 @@ class CashierPage(tk.Frame):
                 pass
             return
 
-        enabled = bool(getattr(self, "_primary_enabled_requested", True))
+        enabled = self._primary_enabled_requested and not self._partial_payments_visible()
         label = getattr(self, "_primary_label", "Checkout")
 
         # If cart is empty, don't allow checkout/proceed/complete.
@@ -14764,119 +14790,249 @@ class CustomersPage(tk.Frame):
         GhostButton(buttons, "Close", win.destroy).pack(side="right")
 
 
-class PartialPaymentsPage(tk.Frame):
-    def __init__(self, parent):
-        super().__init__(parent, bg=UI.CONTENT_BG)
-        card = Card(self, padx=20, pady=16)
-        card.pack(fill="both", expand=True, padx=14, pady=14)
-        HeaderBar(card.inner, "Partial Payments", "Find a customer or receipt and record another payment.").pack(fill="x")
-        actions = tk.Frame(card.inner, bg=UI.CARD)
-        actions.pack(fill="x", pady=10)
-        self.query = ttk.Entry(actions, width=32)
-        self.query.pack(side="left")
-        self.query.bind("<Return>", lambda _event: self.refresh())
-        GhostButton(actions, "Search", self.refresh).pack(side="left", padx=8)
+class PartialPaymentsPanel(tk.Frame):
+    TENDERS = {"Cash": "CASH", "Whish": "WHISH", "Card": "CREDIT_CARD"}
+
+    def __init__(self, parent, on_close):
+        super().__init__(parent, bg=UI.CARD)
+        self.accounts = {}
+        self._account = None
+        self._payment_requests = {}
+        self._history_payments = {}
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        actions = tk.Frame(self, bg=UI.CARD)
+        actions.grid(row=0, column=0, sticky="ew")
+        GhostButton(actions, "Back to Register", on_close).pack(side="left")
+        self.undo = GhostButton(actions, "Undo Payment", self._undo_payment)
+        self.undo.pack(side="left", padx=(6, 0))
+        self.undo.configure(state="disabled")
+
+        search = tk.Frame(self, bg=UI.CARD)
+        search.grid(row=1, column=0, sticky="ew", pady=6)
+        tk.Label(search, text="Name, phone or receipt", bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        fields = tk.Frame(search, bg=UI.CARD)
+        fields.pack(fill="x")
+        self.query = ttk.Entry(fields, width=14)
+        self.query.pack(side="left", fill="x", expand=True)
+        GhostButton(fields, "Search", self.refresh).pack(side="left", padx=6)
         self.settled = tk.BooleanVar(value=False)
-        ttk.Checkbutton(actions, text="Include settled", variable=self.settled, command=self.refresh).pack(side="left")
-        PrimaryButton(actions, "Record Payment", self.open_payment).pack(side="right")
-        self.table = ttk.Treeview(card.inner, show="headings", selectmode="browse",
-                                  columns=("receipt", "customer", "phone", "sale", "paid", "balance"))
-        for column, label, width in (
-            ("receipt", "Receipt", 100), ("customer", "Customer", 160), ("phone", "Phone", 135),
-            ("sale", "Sale total", 90), ("paid", "Paid", 90), ("balance", "Balance", 100),
+        ttk.Checkbutton(fields, text="Include settled", variable=self.settled, command=self.refresh).pack(side="left")
+
+        table_frame = tk.Frame(self, bg=UI.CARD)
+        table_frame.grid(row=2, column=0, sticky="nsew")
+        self.table = ttk.Treeview(table_frame, show="headings", selectmode="browse", height=4,
+                                  columns=("customer", "receipt", "balance"))
+        for column, label, width, anchor in (
+            ("customer", "Customer", 150, "w"),
+            ("receipt", "Receipt", 85, "w"),
+            ("balance", "Balance", 75, "e"),
         ):
             self.table.heading(column, text=label)
-            self.table.column(column, width=width, anchor="e" if column in ("sale", "paid", "balance") else "w")
-        self.table.pack(fill="both", expand=True)
-        self.table.bind("<Double-1>", lambda _event: self.open_payment())
-        self.status = tk.StringVar()
-        tk.Label(card.inner, textvariable=self.status, bg=UI.CARD, fg=UI.MUTED).pack(anchor="w", pady=(6, 0))
-        self.accounts = {}
+            self.table.column(column, width=width, minwidth=55, anchor=anchor, stretch=column == "customer")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.table.configure(yscrollcommand=scrollbar.set)
+        self.table.pack(side="left", fill="both", expand=True)
+        self.table.bind("<<TreeviewSelect>>", self._select_account)
 
-    def refresh(self):
+        self.status = tk.StringVar()
+        self._status_label = tk.Label(self, textvariable=self.status, bg=UI.CARD, fg=UI.MUTED, justify="left")
+        self._status_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        self.details = tk.Frame(self, bg=UI.CARD)
+        self.details.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        self.receipt_detail = tk.StringVar()
+        tk.Label(self.details, textvariable=self.receipt_detail, bg=UI.CARD, fg=UI.TEXT,
+                 font=UI.FONT_SM).pack(anchor="w")
+        self.amounts = tk.StringVar()
+        tk.Label(self.details, textvariable=self.amounts, bg=UI.CARD, fg=UI.TEXT,
+                 font=UI.FONT_MD).pack(anchor="w", pady=(2, 4))
+
+        history_frame = tk.Frame(self.details, bg=UI.CARD)
+        history_frame.pack(fill="x")
+        self.history = ttk.Treeview(history_frame, columns=("time", "method", "value"), show="headings",
+                                    height=2, selectmode="browse")
+        self.history.bind("<<TreeviewSelect>>", self._update_undo_button)
+        self.history.tag_configure("undone", foreground=UI.MUTED)
+        for key, label, width in (("time", "Payment date", 138), ("method", "Method", 68), ("value", "Amount", 68)):
+            self.history.heading(key, text=label)
+            self.history.column(key, width=width, minwidth=55, stretch=key == "time", anchor="e" if key == "value" else "w")
+        history_scroll = ttk.Scrollbar(history_frame, orient="vertical", command=self.history.yview)
+        history_scroll.pack(side="right", fill="y")
+        self.history.configure(yscrollcommand=history_scroll.set)
+        self.history.pack(side="left", fill="x", expand=True)
+
+        self.form = tk.Frame(self.details, bg=UI.CARD)
+        self.form.pack(fill="x", pady=(6, 0))
+        self.amount = tk.StringVar()
+        self.method = tk.StringVar(value="Cash")
+        tk.Label(self.form, text="Payment $", bg=UI.CARD, fg=UI.TEXT).grid(row=0, column=0, sticky="w")
+        self.entry = ttk.Entry(self.form, textvariable=self.amount, width=8)
+        self.entry.grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Combobox(self.form, values=list(self.TENDERS), textvariable=self.method,
+                     width=6, state="readonly").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        self.form.columnconfigure(3, weight=1)
+        self.pay = PrimaryButton(self.form, "Record Payment", self._record_payment)
+        self.pay.configure(padx=8)
+        self.pay.grid(row=0, column=3, sticky="e")
+
+        self.query.bind("<Return>", self._search)
+        self.query.bind("<KP_Enter>", self._search)
+        self.entry.bind("<Return>", self._submit)
+        self.entry.bind("<KP_Enter>", self._submit)
+        self.table.bind("<Double-1>", self._focus_payment)
+        self.table.bind("<Return>", self._focus_payment)
+        self._show_account(None)
+
+        def layout_panel(event):
+            wide = event.width >= 610
+            self.columnconfigure(1, weight=int(wide))
+            self.rowconfigure(3, weight=0)
+            actions.grid_configure(sticky="nw" if wide else "ew")
+            search.grid_configure(row=0 if wide else 1, column=1 if wide else 0, padx=(10 if wide else 0, 0))
+            self.details.grid_configure(row=2 if wide else 3, column=1 if wide else 0,
+                                        sticky="new" if wide else "ew", padx=(10 if wide else 0, 0))
+            self._status_label.configure(wraplength=max(120, event.width - 8))
+            if not self._account:
+                self.details.grid_remove()
+
+        self.bind("<Configure>", layout_panel)
+
+    def refresh(self, updated_account=None, confirmation=""):
+        uid = (self._account or {}).get("sale_uid")
+        self.accounts = {}
+        self.table.delete(*self.table.get_children())
         try:
             accounts = list_partial_payments(self.query.get(), self.settled.get())
         except Exception as exc:
+            self._show_account(updated_account)
+            prefix = f"{confirmation} " if confirmation else ""
+            self.status.set(f"{prefix}Could not refresh balances. {exc}")
+            return
+
+        for row in accounts:
+            row_uid = row["sale_uid"]
+            self.accounts[row_uid] = row
+            self.table.insert("", tk.END, iid=row_uid, values=(
+                row["customer_name"], row["receipt_code"], money(row["remaining"]),
+            ))
+        if uid in self.accounts:
+            self.table.selection_set(uid)
+            self.table.see(uid)
+        self._show_account(updated_account or self.accounts.get(uid))
+        if updated_account and confirmation:
+            self.status.set(f"{confirmation} Remaining balance {money(updated_account['remaining'])}.")
+        elif accounts:
+            self.status.set(f"{len(accounts)} receipts | {money(sum(row['remaining'] for row in accounts))} outstanding")
+        else:
+            self.status.set("No matching receipts.")
+
+    def _select_account(self, _event):
+        selected = self.table.selection()
+        if selected and selected[0] in self.accounts:
+            account = self.accounts[selected[0]]
+            if account != self._account:
+                self._show_account(account)
+
+    def _show_account(self, account):
+        changed = account != self._account
+        self._account = account
+        self._history_payments.clear()
+        self.undo.configure(state="disabled")
+        if not account:
+            self.details.grid_remove()
+            self.amount.set("")
+            return
+
+        self.details.grid()
+        self.receipt_detail.set(f"Receipt {account['receipt_code']} | {account['customer_phone']}")
+        self.amounts.set(f"Balance {money(account['remaining'])}    Paid {money(account['paid'])}")
+        self.history.delete(*self.history.get_children())
+        labels = {key: label for label, key in self.TENDERS.items()}
+        for row in account["payments"]:
+            method = labels.get(row["method"], row["method"])
+            tags = ("undone",) if row.get("reversed_at") else ()
+            iid = self.history.insert("", tk.END, values=(row["created_at"], method, money(row["amount"])), tags=tags)
+            self._history_payments[iid] = row
+            if row.get("reversed_at"):
+                self.history.insert("", tk.END, values=(row["reversed_at"], "Undone", money(-row["amount"])))
+        if account["credited"]:
+            self.history.insert("", tk.END, values=("", "Returns", money(account["credited"])))
+        if account["remaining"]:
+            self.form.pack(fill="x", pady=(6, 0))
+            if changed:
+                self.amount.set(f"{account['remaining']:.2f}")
+        else:
+            self.form.pack_forget()
+            self.amount.set("")
+
+    def _search(self, _event):
+        self.refresh()
+        return "break"
+
+    def _focus_payment(self, _event):
+        self._select_account(_event)
+        if self._account and self._account["remaining"]:
+            self.entry.focus_set()
+            self.entry.select_range(0, tk.END)
+        return "break"
+
+    def _submit(self, _event):
+        self._record_payment()
+        return "break"
+
+    def _record_payment(self):
+        account = self._account
+        if not account or not account["remaining"]:
+            return
+        try:
+            amount = money_amount(self.amount.get().strip())
+            if not 0 < amount <= account["remaining"]:
+                raise ValueError("Enter a payment up to the current balance.")
+            method = self.TENDERS[self.method.get()]
+            key = (account["sale_uid"], amount, method)
+            request_id = self._payment_requests.setdefault(key, uuid.uuid4().hex)
+            updated = collect_partial_payment(key[0], amount, method, request_id)
+        except Exception as exc:
             self.status.set(str(exc))
             return
-        selected = self.table.selection()
-        self.accounts = {account["sale_uid"]: account for account in accounts}
-        self.table.delete(*self.table.get_children())
-        for uid, row in self.accounts.items():
-            self.table.insert("", tk.END, iid=uid, values=(
-                row["receipt_code"], row["customer_name"], row["customer_phone"],
-                money(row["total"]), money(row["paid"]), money(row["remaining"]),
-            ))
-        if selected and self.table.exists(selected[0]):
-            self.table.selection_set(selected[0])
-        total = sum(row["remaining"] for row in accounts)
-        self.status.set(f"{len(accounts)} receipts · {money(total)} outstanding")
+        del self._payment_requests[key]
+        self.refresh(updated, "Payment recorded.")
+        self.amount.set("")
+        newest = next((iid for iid, row in self._history_payments.items() if row.get("request_id") == request_id), None)
+        if newest:
+            self.history.selection_set(newest)
+            self.history.see(newest)
+            self._update_undo_button()
 
-    def open_payment(self):
-        selected = self.table.selection()
-        if not selected:
-            messagebox.showinfo("Partial Payments", "Select a receipt first.", parent=self)
+    def _selected_payment(self):
+        selected = self.history.selection()
+        return self._history_payments.get(selected[0], {}) if selected else {}
+
+    def _update_undo_button(self, _event=None):
+        self.undo.configure(state="normal" if self._selected_payment().get("can_undo") else "disabled")
+
+    def _undo_payment(self):
+        account = self._account
+        payment = self._selected_payment()
+        if not account or not payment.get("can_undo"):
             return
-        account = self.accounts[selected[0]]
-        win = tk.Toplevel(self)
-        win.title("Partial Payments")
-        win.transient(self.winfo_toplevel())
-        win.grab_set()
-        card = Card(win, padx=18, pady=15)
-        card.pack(fill="both", expand=True, padx=10, pady=10)
-        HeaderBar(card.inner, account["customer_name"], f"Receipt {account['receipt_code']} · {account['customer_phone']}").pack(fill="x")
-        remaining = tk.StringVar()
-        tk.Label(card.inner, textvariable=remaining, bg=UI.CARD, fg=UI.TEXT, font=UI.FONT_LG).pack(anchor="w", pady=8)
-        history = ttk.Treeview(card.inner, columns=("time", "method", "value"), show="headings", height=6)
-        for key, label, width in (("time", "Date", 165), ("method", "Method", 100), ("value", "Amount", 90)):
-            history.heading(key, text=label)
-            history.column(key, width=width)
-        history.pack(fill="both", expand=True)
-        amount = tk.StringVar(value=f"{account['remaining']:.2f}")
-        method = tk.StringVar(value="Cash")
-        tenders = {"Cash": "CASH", "Whish": "WHISH", "Card": "CREDIT_CARD"}
-        form = tk.Frame(card.inner, bg=UI.CARD)
-        form.pack(fill="x", pady=(12, 0))
-        tk.Label(form, text="Payment", bg=UI.CARD).pack(side="left")
-        entry = ttk.Entry(form, textvariable=amount, width=12)
-        entry.pack(side="left", padx=8)
-        ttk.Combobox(form, values=list(tenders), textvariable=method, width=9, state="readonly").pack(side="left")
-        request_id = uuid.uuid4().hex
-
-        def show_history():
-            history.delete(*history.get_children())
-            labels = {key: label for label, key in tenders.items()}
-            for row in account["payments"]:
-                history.insert("", tk.END, values=(row["created_at"], labels.get(row["method"], row["method"]), money(row["amount"])))
-            if account["credited"]:
-                history.insert("", tk.END, values=("", "Returns", money(account["credited"])))
-            remaining.set(f"Balance {money(account['remaining'])}")
-            pay.config(state="normal" if account["remaining"] else "disabled")
-
-        def save():
-            nonlocal account, request_id
-            if not account["remaining"]:
-                return
-            try:
-                value = money_amount(amount.get().strip())
-                if not 0 < value <= account["remaining"]:
-                    raise ValueError("Enter a payment up to the current balance.")
-                account = collect_partial_payment(account["sale_uid"], value, tenders[method.get()], request_id)
-            except Exception as exc:
-                messagebox.showerror("Partial Payments", str(exc), parent=win)
-                return
-            request_id = uuid.uuid4().hex
-            amount.set(f"{account['remaining']:.2f}")
-            show_history()
-            self.refresh()
-
-        pay = PrimaryButton(form, "Save Payment", save)
-        pay.pack(side="right")
-        entry.bind("<Return>", lambda _event: save())
-        win.bind("<Escape>", lambda _event: win.destroy())
-        show_history()
-        entry.focus_set()
-        entry.select_range(0, tk.END)
+        if not messagebox.askyesno(
+            "Undo Payment",
+            f"Undo {money(payment['amount'])} on receipt {account['receipt_code']} for {account['customer_name']}?\n\n"
+            "This will restore the amount to the customer's balance.",
+            parent=self,
+        ):
+            return
+        try:
+            updated = reverse_partial_payment(account["sale_uid"], payment["request_id"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.status.set(str(exc))
+            return
+        self.refresh(updated, "Payment undone.")
+        self.amount.set("")
 
 
 # ---------------- OFFERS PAGE ----------------
@@ -15549,6 +15705,31 @@ class SettingsPage(tk.Frame):
         st_row = tk.Frame(body.inner, bg=UI.CARD)
         st_row.pack(fill="x")
         ttk.Entry(st_row, textvariable=self.store_subtitle_var).pack(fill="x")
+
+        # -------- Receipt social QR codes --------
+        receipt_links = get_receipt_social_links()
+        instagram_var = tk.StringVar(value=receipt_links.get("Instagram", ""))
+        facebook_var = tk.StringVar(value=receipt_links.get("Facebook", ""))
+        tk.Label(body.inner, text="Receipt Social QR Codes", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(
+            anchor="w", pady=(18, 6),
+        )
+        for platform, value in (("Instagram", instagram_var), ("Facebook", facebook_var)):
+            row = tk.Frame(body.inner, bg=UI.CARD)
+            row.pack(fill="x", pady=(0, 4))
+            tk.Label(row, text=platform, width=11, anchor="w", bg=UI.CARD).pack(side="left")
+            ttk.Entry(row, textvariable=value).pack(side="left", fill="x", expand=True)
+
+        def save_receipt_links():
+            try:
+                links = set_receipt_social_links(instagram_var.get(), facebook_var.get())
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Receipt Social QR Codes", str(exc), parent=self)
+                return
+            instagram_var.set(links.get("Instagram", ""))
+            facebook_var.set(links.get("Facebook", ""))
+            messagebox.showinfo("Receipt Social QR Codes", "Saved for this register's receipts.", parent=self)
+
+        ttk.Button(body.inner, text="Save Receipt Links", command=save_receipt_links).pack(anchor="w", pady=(4, 0))
 
         # -------- Currency --------
         try:
@@ -19034,13 +19215,40 @@ class DataHealthPage(tk.Frame):
         self.refresh()
 
 
+def _acknowledge_update_after_layout(app):
+    acknowledgment = app_update.acknowledge_startup()
+    if acknowledgment is None:
+        return
+    result_path = acknowledgment.with_name("result.json")
+
+    def wait_for_installer():
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            result = {}
+        if result.get("state") == "success":
+            os.environ.pop("MASKPOS_UPDATE_NONCE", None)
+            os.environ.pop("MASKPOS_UPDATE_ACK_PATH", None)
+            resume_background_services()
+            app.deiconify()
+            app.after(300, app._check_unclosed_shift)
+        elif result.get("state") != "failed":
+            app.after(250, wait_for_installer)
+
+    wait_for_installer()
+
+
 if __name__ == "__main__":
     _acquire_single_instance()
-    # _start_host_server_if_needed()  # server is started by backend_init() when mode == 'host'
-    backend_init(APP_TITLE, interactive=True)
-
-    app = MaskPOS()
     try:
+        checking_update = bool(os.environ.get("MASKPOS_UPDATE_NONCE") and os.environ.get("MASKPOS_UPDATE_ACK_PATH"))
+        backend_init(APP_TITLE, interactive=not checking_update,
+                     reuse_saved_connection="--choose-connection" not in sys.argv[1:])
+        app = MaskPOS()
+        if checking_update:
+            app.withdraw()
+            app.update_idletasks()
+            _acknowledge_update_after_layout(app)
         app.mainloop()
     finally:
         _release_single_instance()

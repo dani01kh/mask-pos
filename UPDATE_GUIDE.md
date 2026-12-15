@@ -24,6 +24,21 @@ Settings -> App Updates -> Check for Updates
 
 The app checks GitHub Releases and downloads the ZIP asset from the newest release.
 
+Updates require the release asset's SHA-256 digest. The installer waits for the
+old process to exit, backs up every application entry it replaces, and checks a
+nonce-bound startup acknowledgment from the new process. Startup failure restores
+the previous application files. Application startup must remain compatible with
+the existing database: this rollback does not undo schema migrations.
+
+Run `./scripts/verify_local.ps1` before building. This runs isolated Python,
+Cloudflare-worker, and Windows-installer failure tests. It does not use the live
+database, cloud service, printers, or installed application.
+
+The package builder excludes database files and produces a `.sha256` sidecar.
+SHA-256 verifies downloaded bytes; it does not replace Windows code signing.
+Production releases still need the publisher's signing certificate and a pilot
+on the actual register/printer hardware.
+
 ## Protected Local Files
 
 The updater does not replace local store data or settings:
@@ -33,6 +48,9 @@ The updater does not replace local store data or settings:
 - `cloudflare_pos_config.json`
 - `cloud_sync_device.json`
 - `config.json`
+- `cashier_recovery.json`
+- `pending_exchange_credit.json`
+- `.restore_pending.json`
 - `backups/`
 - `data/`
 - `receipts/`

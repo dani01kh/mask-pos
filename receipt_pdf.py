@@ -3,6 +3,7 @@ from pathlib import Path
 from datetime import datetime
 import tempfile
 import re
+from textwrap import wrap
 
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
@@ -11,9 +12,12 @@ from reportlab.lib.units import mm
 # Safe margins for 80mm thermal paper
 LEFT_SAFE = 2 * mm
 RIGHT_SAFE = 10 * mm
+from reportlab.graphics import renderPDF
 from reportlab.graphics.barcode import code128
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from reportlab.graphics.shapes import Drawing
 
-from backend import get_store_subtitle
+from backend import get_receipt_social_links, get_store_subtitle, receipt_social_caption
 from return_policy import return_policy_receipt_lines
 
 
@@ -118,24 +122,86 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     # Thermal paper sizing (80mm width) with dynamic height so it doesn't print tiny at the bottom.
     paper_w = 80 * mm
     line_h = 5.0 * mm
+    social_links = get_receipt_social_links()
+    qr_size = 26 * mm
 
-    # Estimate needed height
-    header_lines = 8 + (1 if str(_row_get(sale, "customer_phone", "") or "").strip() else 0)
-    item_lines = max(0, len(items)) * 2
-    footer_lines = 8 + (2 if str(_row_get(sale, "loyalty_reward_message", "") or "").strip() else 0)
+    item_rows = []
+    subtotal = 0.0
+    pre_subtotal = 0.0
+    item_lines = 0
+    for item in items:
+        name = str(_row_get(item, "name", "") or "")
+        qty = int(_row_get(item, "qty", 0) or 0)
+        price = float(_row_get(item, "price", 0.0) or 0.0)
+        original_price = float(_row_get(item, "original_unit_price", price) or price)
+        lt = float(_row_get(item, "line_total", price * qty) or 0.0)
+        effective_unit = lt / qty if qty else price
+        name_lines = wrap(name, width=28)[:2] or [""]
+        item_rows.append((name_lines, qty, price, original_price, effective_unit, lt))
+        item_lines += len(name_lines) + 1 + int(original_price - effective_unit > 0.005)
+        pre_subtotal += max(price, original_price) * qty
+        subtotal += lt
+
+    total_due = float(_row_get(sale, "total_amount", subtotal) or subtotal)
+
+    # Compute discount from item lines (difference between price*qty and line_total)
+    discount_amt = round(pre_subtotal - subtotal, 2)
+    if discount_amt < 0:
+        discount_amt = 0.0
+
+    # Exchange credit (stored historically in discount_total/order_discount_total)
+    credit_amt = 0.0
+    try:
+        credit_amt = float(_row_get(sale, "store_credit_used", 0.0) or 0.0)
+    except Exception:
+        credit_amt = 0.0
+    if credit_amt <= 0:
+        try:
+            credit_amt = float(_row_get(sale, "discount_total", 0.0) or 0.0)
+        except Exception:
+            credit_amt = 0.0
+    if credit_amt <= 0:
+        try:
+            credit_amt = float(_row_get(sale, "order_discount_total", 0.0) or 0.0)
+        except Exception:
+            credit_amt = 0.0
+    if credit_amt < 0:
+        credit_amt = 0.0
+
+    loyalty_discount = max(0.0, float(_row_get(sale, "loyalty_discount_amount", 0.0) or 0.0))
+    points_discount = max(0.0, float(_row_get(sale, "loyalty_points_discount_amount", 0.0) or 0.0))
+    other_discount = max(0.0, round(discount_amt - loyalty_discount - points_discount, 2))
+
+    try:
+        subtitle = get_store_subtitle()
+    except Exception:
+        subtitle = ""
+    customer_phone = str(_row_get(sale, "customer_phone", "") or "").strip()
+    customer_name = str(_row_get(sale, "customer_name", "") or "").strip()
     partial_payment = str(_row_get(sale, "payment_method", "")).upper() == "PARTIAL"
-    if partial_payment:
-        footer_lines += 2
-    barcode_block = 32 * mm
-    min_h = 140 * mm
-    est_h = (header_lines + item_lines + footer_lines) * line_h + barcode_block + 20 * mm
-    paper_h = max(min_h, min(800 * mm, est_h))
-    TOP_SAFE = 8 * mm  # safe top margin to avoid first-line clipping on thermal printers
+    payment_breakdown = _payment_breakdown(sale)
+    wheel_prize = _wheel_prize_for_sale(sale)
+    reward_message = str(_row_get(sale, "loyalty_reward_message", "") or "").strip()
+    points_redeemed = int(_row_get(sale, "loyalty_points_redeemed", 0) or 0)
+    policy_lines = return_policy_receipt_lines(sale)
+
+    header_lines = 4 + bool(shop_name) + bool(subtitle) + bool(customer_phone)
+    footer_lines = 6 + sum(value > 0.009 for value in (other_discount, loyalty_discount, points_discount, credit_amt))
+    footer_lines += (2 * partial_payment + 2 * bool(wheel_prize) + 2 * bool(reward_message)
+                     + (points_redeemed > 0) + len(policy_lines) + bool(policy_lines))
+    if len(payment_breakdown) > 1:
+        footer_lines += len(payment_breakdown)
+
+    TOP_SAFE = 8 * mm
+    footer_height = footer_lines * line_h + 32 * mm
+    if social_links:
+        footer_height += qr_size + 9 * mm
+    estimated_height = TOP_SAFE + (header_lines + item_lines) * line_h + footer_height + 8 * mm
+    paper_h = max(140 * mm, min(800 * mm, estimated_height))
 
     c = canvas.Canvas(str(pdf_path), pagesize=(paper_w, paper_h))
 
     left = 4 * mm
-    right = paper_w - 4 * mm
     center = paper_w / 2
 
     # Start as close to the top as possible (some printers still add a small hardware margin).
@@ -166,85 +232,36 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     # Header (two-line brand)
     if shop_name:
         draw_center(shop_name, bold=True, size=16)
-    try:
-        sub = get_store_subtitle()
-    except Exception:
-        sub = ""
-    if sub:
-        draw_center(sub, bold=False, size=11)
+    if subtitle:
+        draw_center(subtitle, bold=False, size=11)
     draw_center(f"Receipt #: {receipt_code}", size=11)
     draw_center(f"Date: {created_at}", size=10)
     draw_center(f"Payment: {payment}", size=10)
-    customer_phone = str(_row_get(sale, "customer_phone", "") or "").strip()
-    customer_name = str(_row_get(sale, "customer_name", "") or "").strip()
     if customer_phone:
         draw_center(f"Customer: {customer_name or 'Customer'} · {_masked_phone(customer_phone)}", size=9)
     draw_left("-" * 42, size=10)
 
-    subtotal = 0.0
-    pre_subtotal = 0.0
-    for it in items:
-        name = str(_row_get(it, "name", "")) or ""
-        qty = int(_row_get(it, "qty", 0) or 0)
-        price = float(_row_get(it, "price", 0.0) or 0.0)
-        original_price = float(_row_get(it, "original_unit_price", price) or price)
-        lt = float(_row_get(it, "line_total", price * qty) or 0.0)
-        pre_subtotal += float(max(price, original_price) * qty)
-        subtotal += lt
-
-        # Wrap product name to fit thermal width
-        max_chars = 28
-        name_lines = [name[i:i + max_chars] for i in range(0, len(name), max_chars)] or [""]
+    for name_lines, qty, price, original_price, effective_unit, lt in item_rows:
         draw_left(name_lines[0], bold=True, size=10)
         if len(name_lines) > 1:
             draw_left(name_lines[1], bold=False, size=10)
-
-        effective_unit = (lt / qty) if qty else price
         if original_price - effective_unit > 0.005:
-            pct = ((original_price - effective_unit) / original_price * 100.0) if original_price > 0 else 0.0
+            pct = (original_price - effective_unit) / original_price * 100 if original_price > 0 else 0
             draw_left(f"{qty} x ${effective_unit:.2f} = ${lt:.2f}", size=10)
-            draw_left(f"  DISCOUNT: was ${original_price:.2f}  (-${original_price-effective_unit:.2f}, {pct:.0f}%)", size=9)
+            draw_left(f"  DISCOUNT: was ${original_price:.2f}  (-${original_price - effective_unit:.2f}, {pct:.0f}%)", size=9)
         else:
             draw_left(f"{qty} x ${price:.2f} = ${lt:.2f}", size=10)
 
-        # If we're getting close to the bottom, start a new (thermal-sized) page
         if y < 40 * mm:
             c.showPage()
             y = paper_h - TOP_SAFE
-            c.setPageSize((paper_w, paper_h))
+
+    if y < footer_height + 6 * mm:
+        c.showPage()
+        y = paper_h - TOP_SAFE
 
     draw_left("-" * 42, size=10)
-    total_due = float(_row_get(sale, "total_amount", subtotal) or subtotal)
-
-    # Compute discount from item lines (difference between price*qty and line_total)
-    discount_amt = round(pre_subtotal - subtotal, 2)
-    if discount_amt < 0:
-        discount_amt = 0.0
-
-    # Exchange credit (stored historically in discount_total/order_discount_total)
-    credit_amt = 0.0
-    try:
-        credit_amt = float(_row_get(sale, "store_credit_used", 0.0) or 0.0)
-    except Exception:
-        credit_amt = 0.0
-    if credit_amt <= 0:
-        try:
-            credit_amt = float(_row_get(sale, "discount_total", 0.0) or 0.0)
-        except Exception:
-            credit_amt = 0.0
-    if credit_amt <= 0:
-        try:
-            credit_amt = float(_row_get(sale, "order_discount_total", 0.0) or 0.0)
-        except Exception:
-            credit_amt = 0.0
-    if credit_amt < 0:
-        credit_amt = 0.0
-
-    # Totals: show discount line ONLY when a discount is applied
     draw_right(f"SUBTOTAL: ${pre_subtotal:.2f}", size=11)
-    loyalty_discount = max(0.0, float(_row_get(sale, "loyalty_discount_amount", 0.0) or 0.0))
-    points_discount = max(0.0, float(_row_get(sale, "loyalty_points_discount_amount", 0.0) or 0.0))
-    other_discount = max(0.0, round(discount_amt - loyalty_discount - points_discount, 2))
     if other_discount > 0.009:
         draw_right(f"DISCOUNT: -${other_discount:.2f}", size=11)
     if loyalty_discount > 0.009:
@@ -259,24 +276,19 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
         paid = _note_float(_row_get(sale, "notes", ""), "BALANCE_INITIAL")
         draw_right(f"FIRST PAYMENT: ${paid:.2f}", size=11)
         draw_right(f"BALANCE AT SALE: ${max(0, total_due - paid):.2f}", size=11)
-    payment_breakdown = _payment_breakdown(sale)
     if len(payment_breakdown) > 1:
         for label, amount in payment_breakdown:
             draw_right(f"{label.upper()}: ${amount:.2f}", size=10)
-    wheel_prize = _wheel_prize_for_sale(sale)
     if wheel_prize:
         draw_left("")
         draw_center(f"Wheel prize: {wheel_prize}", bold=True, size=10)
-    reward_message = str(_row_get(sale, "loyalty_reward_message", "") or "").strip()
     if reward_message:
         draw_left("")
         draw_center(reward_message, bold=True, size=9)
-    points_redeemed = int(_row_get(sale, "loyalty_points_redeemed", 0) or 0)
     if points_redeemed > 0:
         draw_center(f"Used {points_redeemed} loyalty points", size=9)
 
     draw_left("")
-    policy_lines = return_policy_receipt_lines(sale)
     for policy_line in policy_lines:
         draw_center(policy_line, bold=True, size=9)
     if policy_lines:
@@ -300,6 +312,25 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
 
     y = draw_y - 6 * mm
     draw_center("Thank you!", size=11)
+
+    if social_links:
+        qr_y = y - qr_size - 2 * mm
+        column_width = (paper_w - 2 * left) / len(social_links)
+        for index, (platform, url) in enumerate(social_links.items()):
+            qr_center = left + column_width * (index + 0.5)
+            graphic = Drawing(qr_size, qr_size)
+            graphic.add(QrCodeWidget(url, barWidth=qr_size, barHeight=qr_size, barBorder=4, barLevel="M"))
+            renderPDF.draw(graphic, c, qr_center - qr_size / 2, qr_y)
+
+            caption, handle = receipt_social_caption(platform, url)
+            c.setFont("Helvetica-Bold", 8 if len(social_links) > 1 else 9)
+            c.drawCentredString(qr_center, qr_y - 2 * mm, caption)
+            if handle:
+                width_at_9 = c.stringWidth(handle, "Helvetica", 9)
+                c.setFont("Helvetica", min(9, 9 * (column_width - 2 * mm) / width_at_9))
+                c.drawCentredString(qr_center, qr_y - 6 * mm, handle)
+            c.linkURL(url, (qr_center - column_width / 2, qr_y - 7 * mm,
+                            qr_center + column_width / 2, qr_y + qr_size), thickness=0)
 
     c.save()
     return pdf_path

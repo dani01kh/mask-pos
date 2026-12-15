@@ -25,6 +25,7 @@ import time
 import threading
 import socket
 import uuid
+from urllib.parse import urlsplit, urlunsplit
 import pos_security as security
 import pos_storage
 import pos_offers
@@ -1198,6 +1199,65 @@ def set_store_subtitle(text: str) -> None:
     _save_config(cfg)
 
 
+_RECEIPT_SOCIAL_DOMAINS = {"Instagram": "instagram.com", "Facebook": "facebook.com"}
+_DEFAULT_RECEIPT_SOCIAL_LINKS = {"Instagram": "themaskwear", "Facebook": "themaskwear"}
+
+
+def _receipt_social_url(platform, value):
+    link = str(value or "").strip()
+    if not link:
+        return ""
+    domain = _RECEIPT_SOCIAL_DOMAINS[platform]
+    handle = link.removeprefix("@")
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,75}", handle) and not handle.lower().endswith(domain):
+        link = f"https://www.{domain}/{handle}/"
+    elif "://" not in link:
+        link = "https://" + link
+    try:
+        url = urlsplit(link)
+    except ValueError:
+        raise ValueError(f"Enter a valid {platform} profile link or handle.") from None
+    allowed_hosts = {domain, f"www.{domain}", f"m.{domain}"}
+    if (url.scheme not in {"http", "https"} or url.netloc.lower() not in allowed_hosts
+            or not url.path.strip("/") or len(link) > 240
+            or not link.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in link)):
+        raise ValueError(f"Enter a valid {platform} profile link or handle.")
+    return urlunsplit(("https", f"www.{domain}", url.path, url.query, ""))
+
+
+def get_receipt_social_links() -> dict[str, str]:
+    stored = _load_config().get("receipt_social_links", _DEFAULT_RECEIPT_SOCIAL_LINKS)
+    if not isinstance(stored, dict):
+        return {}
+    links = {}
+    for platform in _RECEIPT_SOCIAL_DOMAINS:
+        try:
+            url = _receipt_social_url(platform, stored.get(platform))
+        except ValueError:
+            continue
+        if url:
+            links[platform] = url
+    return links
+
+
+def receipt_social_caption(platform: str, url: str) -> tuple[str, str]:
+    caption = f"Follow us on {platform}"
+    parsed = urlsplit(url)
+    profile = parsed.path.strip("/")
+    handle = f"@{profile}" if not parsed.query and re.fullmatch(r"[A-Za-z0-9_.]{1,30}", profile) else ""
+    return caption, handle
+
+
+def set_receipt_social_links(instagram: str, facebook: str) -> dict[str, str]:
+    links = {}
+    for platform, value in (("Instagram", instagram), ("Facebook", facebook)):
+        url = _receipt_social_url(platform, value)
+        if url:
+            links[platform] = url
+    security.update_config(BASE_DIR, {"receipt_social_links": links})
+    return links
+
+
 # ---------------- RETURN / EXCHANGE POLICY ----------------
 
 def get_return_exchange_days() -> int:
@@ -2167,22 +2227,18 @@ def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
 
 # ---------------- INIT (THIS IS WHAT YOU USE) ----------------
 
-def backend_init(app_title: str = "Mask POS", interactive: bool = False) -> None:
-    """
-    Call once at startup.
-
-    interactive=False:
-      - reads pos_config.json and starts host/connect automatically
-      - if no config exists, falls back to standalone
-
-    interactive=True:
-      - shows the chooser window, then saves config
-    """
+def backend_init(app_title: str = "Mask POS", interactive: bool = False, *,
+                 reuse_saved_connection: bool = False) -> None:
+    """Start the backend. Interactive startup can reuse a configured local mode."""
     global _MODE, BASE_URL, _MANAGER_SESSION
 
     cfg = _load_config()
+    saved_mode = str(cfg.get("mode") or "").strip()
+    skip_chooser = reuse_saved_connection and (
+        saved_mode == "standalone" or (saved_mode == "cloud" and supabase_emergency_enabled())
+    )
 
-    if interactive:
+    if interactive and not skip_chooser:
         mode, url, port = _tk_choose_mode(app_title)
         if mode == "__cancel__":
             raise SystemExit(0)
@@ -3134,6 +3190,17 @@ def collect_partial_payment(sale_uid, amount, method, request_id):
         return account
     return _remote_post("/partial-payments/collect", {
         "sale_uid": sale_uid, "amount": amount, "method": method, "request_id": request_id,
+    })["account"]
+
+
+def reverse_partial_payment(sale_uid, payment_request_id):
+    if _use_local_db():
+        account, reversal = _local().reverse_partial_payment(sale_uid, payment_request_id)
+        if reversal:
+            _cloud_enqueue("create", "cash_movement", reversal["id"], reversal)
+        return account
+    return _remote_post("/partial-payments/reverse", {
+        "sale_uid": sale_uid, "payment_request_id": payment_request_id,
     })["account"]
 
 
@@ -4163,27 +4230,27 @@ def backup_pos_db(keep_last: int = 30, upload_offsite: bool = True) -> bool:
                 pass
 
 
+def resume_background_services() -> None:
+    _start_cloud_sync_if_local()
+    _start_periodic_backup_if_local()
+
+
 def _start_periodic_backup_if_local(interval_seconds: int = 6 * 60 * 60) -> None:
-    if os.environ.get("MASKPOS_UPDATE_NONCE"):
-        return
-    """Refresh today's local snapshot on startup and periodically while open."""
+    """Run the startup snapshot and later backups on a background thread."""
     global _BACKUP_THREAD
-    if backend_mode() == "connect":
+    if os.environ.get("MASKPOS_UPDATE_NONCE") or backend_mode() == "connect":
         return
-    try:
-        backup_pos_db()
-    except Exception:
-        pass
     if _BACKUP_THREAD is not None and _BACKUP_THREAD.is_alive():
         return
+
+    interval = max(60, int(interval_seconds or 0))
     _BACKUP_STOP_EVENT.clear()
 
     def worker() -> None:
-        while not _BACKUP_STOP_EVENT.wait(max(60, int(interval_seconds or 0))):
-            try:
-                backup_pos_db()
-            except Exception:
-                pass
+        while not _BACKUP_STOP_EVENT.is_set():
+            backup_pos_db()
+            if _BACKUP_STOP_EVENT.wait(interval):
+                break
 
     _BACKUP_THREAD = threading.Thread(target=worker, daemon=True, name="maskpos-backup")
     _BACKUP_THREAD.start()
@@ -4451,6 +4518,10 @@ def test_print_configured() -> bool:
     name = cfg.get("printer_name") or ""
     if not name:
         return False
+    if get_receipt_social_links():
+        return print_configured_receipt("MASK POS TEST PRINT", {
+            "id": 0, "total_amount": 0.0, "payment_method": "CASH",
+        }, [])
     mode = (cfg.get("print_mode") or "raw").lower()
     if mode == "raw":
         text = "MASK POS TEST PRINT\r\n------------------------------\r\nOK\r\n\r\n\r\n"
@@ -4893,7 +4964,7 @@ for _mutation_name in (
     "create_sale", "delete_sale", "void_sale", "update_sale_payment_method", "update_sale_payment_split",
     "create_return", "void_return", "reset_returns_for_sale", "create_bon", "void_bon",
     "ensure_employee", "deactivate_employee", "open_shift", "close_shift", "close_shift_with_cash_takeout",
-    "record_cash_movement", "reverse_cash_movement", "upsert_customer", "set_loyalty_program", "collect_partial_payment",
+    "record_cash_movement", "reverse_cash_movement", "upsert_customer", "set_loyalty_program", "collect_partial_payment", "reverse_partial_payment",
     "repair_broken_product_links", "recreate_and_repair_product",
 ):
     if _mutation_name in globals():

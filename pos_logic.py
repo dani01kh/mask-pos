@@ -3992,7 +3992,7 @@ def reverse_cash_movement(movement_id, reason="", changed_by=""):
         movement = cur.execute("SELECT * FROM cash_movements WHERE id = ? LIMIT 1", (int(movement_id),)).fetchone()
         if not movement:
             raise ValueError("Cash movement not found.")
-        if movement["reason"] == "Balance payment":
+        if movement["reason"] in ("Balance payment", "Balance payment reversal"):
             raise ValueError("Balance payments are recorded against the customer receipt.")
         notes = str(movement["notes"] or "")
         if f"REVERSAL_OF={int(movement_id)}" in notes:
@@ -4480,7 +4480,7 @@ def _balance_notes(notes):
     return dict(part.split("=", 1) for part in str(notes or "").split(";") if "=" in part)
 
 
-def _balance_summary(cur, sale, movements=None):
+def _balance_summary(cur, sale, movements=None, open_shift_id=None):
     if sale["payment_method"] != "PARTIAL":
         return None
     initial = _balance_notes(sale["notes"])
@@ -4489,22 +4489,36 @@ def _balance_summary(cur, sale, movements=None):
     uid = str(sale["sale_uid"])
     if movements is None:
         movements = cur.execute(
-            "SELECT * FROM cash_movements WHERE reason = 'Balance payment' AND notes LIKE ? ORDER BY id",
-            (f"BALANCE_SALE={uid};%",),
+            "SELECT * FROM cash_movements WHERE reason IN ('Balance payment', 'Balance payment reversal') AND instr(notes, ?) = 1 ORDER BY id",
+            (f"BALANCE_SALE={uid};",),
         ).fetchall()
     payments = [{"created_at": sale["created_at"], "method": initial.get("BALANCE_METHOD", ""),
                  "amount": paid_today / 100, "shift_id": sale["shift_id"]}]
-    paid_later = 0
-    for movement in movements:
-        notes = _balance_notes(movement["notes"])
-        value = money_cents(notes["BALANCE_AMOUNT"])
-        paid_later += value
-        payments.append({"created_at": movement["created_at"], "method": notes["BALANCE_METHOD"],
-                         "amount": value / 100, "shift_id": movement["shift_id"]})
     return_rows = cur.execute(
         "SELECT notes FROM returns WHERE original_sale_id = ? AND COALESCE(is_voided, 0) = 0", (sale["id"],),
-    )
+    ).fetchall()
     credited = sum(money_cents(_balance_notes(row["notes"]).get("BALANCE_CREDIT", 0)) for row in return_rows)
+    reversals = {
+        _balance_notes(row["notes"]).get("BALANCE_REVERSAL"): row["created_at"]
+        for row in movements if row["reason"] == "Balance payment reversal"
+    }
+    paid_later = 0
+    for movement in movements:
+        if movement["reason"] != "Balance payment":
+            continue
+        notes = _balance_notes(movement["notes"])
+        value = money_cents(notes["BALANCE_AMOUNT"])
+        request_id = notes.get("BALANCE_REQUEST")
+        reversed_at = reversals.get(request_id)
+        if reversed_at is None:
+            paid_later += value
+        payments.append({
+            "created_at": movement["created_at"], "method": notes["BALANCE_METHOD"],
+            "amount": value / 100, "shift_id": movement["shift_id"], "request_id": request_id,
+            "reversed_at": reversed_at,
+            "can_undo": bool(request_id and open_shift_id is not None and movement["shift_id"] == open_shift_id
+                             and reversed_at is None and not return_rows and not sale["is_voided"]),
+        })
     return {
         "sale_id": int(sale["id"]), "sale_uid": uid, "receipt_code": str(sale["receipt_code"] or sale["id"]),
         "created_at": sale["created_at"], "customer_name": sale["customer_name"], "customer_phone": sale["customer_phone"],
@@ -4527,11 +4541,13 @@ def list_partial_payments(query="", include_settled=False):
             (q, q, q, str(query or "").strip()),
         ).fetchall()
         grouped = {}
-        for row in cur.execute("SELECT * FROM cash_movements WHERE reason='Balance payment' ORDER BY id"):
+        open_shift = cur.execute("SELECT id FROM cash_shifts WHERE closed_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+        open_shift_id = open_shift["id"] if open_shift else None
+        for row in cur.execute("SELECT * FROM cash_movements WHERE reason IN ('Balance payment', 'Balance payment reversal') ORDER BY id"):
             grouped.setdefault(_balance_notes(row["notes"]).get("BALANCE_SALE"), []).append(row)
         accounts = []
         for sale in sales:
-            account = _balance_summary(cur, sale, grouped.get(sale["sale_uid"], []))
+            account = _balance_summary(cur, sale, grouped.get(sale["sale_uid"], []), open_shift_id)
             if include_settled or account["remaining"] > 0:
                 accounts.append(account)
         return accounts
@@ -4559,13 +4575,13 @@ def collect_partial_payment(sale_uid, amount, method, request_id):
             "SELECT id, notes FROM cash_movements WHERE reason='Balance payment' AND instr(notes, ?) = 1",
             (f"BALANCE_SALE={sale_uid};BALANCE_REQUEST={request_id};",),
         ).fetchone()
+        shift = cur.execute("SELECT * FROM cash_shifts WHERE closed_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
         if previous:
             if previous["notes"] != notes:
                 raise ValueError("This payment request was already used for a different amount or method.")
-            return _balance_summary(cur, sale), None
+            return _balance_summary(cur, sale, open_shift_id=shift["id"] if shift else None), None
         if value > money_cents(_balance_summary(cur, sale)["remaining"]):
             raise ValueError("The payment exceeds the current balance. Refresh and try again.")
-        shift = cur.execute("SELECT * FROM cash_shifts WHERE closed_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
         if not shift:
             raise ValueError("Open a shift before recording a payment.")
         cash_amount = value / 100 if method == "CASH" else 0.0
@@ -4577,9 +4593,52 @@ def collect_partial_payment(sale_uid, amount, method, request_id):
              cash_amount, shift["employee_id"], notes),
         )
         payment = dict(cur.execute("SELECT * FROM cash_movements WHERE id = ?", (movement.lastrowid,)).fetchone())
-        account = _balance_summary(cur, sale)
+        account = _balance_summary(cur, sale, open_shift_id=shift["id"])
         conn.commit()
         return account, payment
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def reverse_partial_payment(sale_uid, payment_request_id):
+    payment_request_id = str(payment_request_id or "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", payment_request_id):
+        raise ValueError("Select a recorded payment to undo.")
+    conn = get_conn()
+    try:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        cur = conn.cursor()
+        sale = cur.execute("SELECT * FROM sales WHERE sale_uid=? AND payment_method='PARTIAL'", (sale_uid,)).fetchone()
+        if not sale or sale["is_voided"]:
+            raise ValueError("This partial payment account is no longer active.")
+        shift = cur.execute("SELECT id FROM cash_shifts WHERE closed_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+        open_shift_id = shift["id"] if shift else None
+        account = _balance_summary(cur, sale, open_shift_id=open_shift_id)
+        payment = next((row for row in account["payments"] if row.get("request_id") == payment_request_id), None)
+        if not payment:
+            raise ValueError("This payment could not be found on the selected receipt.")
+        if payment["reversed_at"] is not None:
+            return account, None
+        if not payment["can_undo"]:
+            raise ValueError("You can undo payments from the open shift on receipts with no returns.")
+
+        notes = f"BALANCE_SALE={sale_uid};BALANCE_REVERSAL={payment_request_id}"
+        reversal = cur.execute(
+            """INSERT INTO cash_movements (created_at, shift_id, movement_type, amount_usd, amount_lbp,
+                       lbp_per_usd, amount_value, reason, employee_id, employee_name, notes)
+               SELECT ?, shift_id, 'OUT', amount_usd, amount_lbp, lbp_per_usd, amount_value,
+                      'Balance payment reversal', employee_id, employee_name, ?
+               FROM cash_movements WHERE reason='Balance payment' AND instr(notes, ?) = 1 LIMIT 1""",
+            (_now_iso(), notes, f"BALANCE_SALE={sale_uid};BALANCE_REQUEST={payment_request_id};"),
+        )
+        movement = dict(cur.execute("SELECT * FROM cash_movements WHERE id=?", (reversal.lastrowid,)).fetchone())
+        account = _balance_summary(cur, sale, open_shift_id=open_shift_id)
+        conn.commit()
+        return account, movement
     except Exception:
         conn.rollback()
         raise

@@ -1,185 +1,137 @@
-param(
-    [Parameter(Mandatory = $true)]
-    [string]$PackageZip,
-
-    [Parameter(Mandatory = $true)]
-    [string]$AppDir,
-
-    [Parameter(Mandatory = $true)]
-    [string]$RestartExe,
-
-    [Parameter(Mandatory = $true)]
-    [int]$ParentPid,
-
-    [Parameter(Mandatory = $true)]
-    [string]$LogPath,
-
-    [Parameter(Mandatory = $true)]
-    [string]$ResultPath,
-
-    [switch]$NonInteractive,
-    [string]$ExpectedVersion,
-    [string]$ExpectedSha256
+﻿param(
+ [Parameter(Mandatory=$true)][string]$PackageZip,
+ [Parameter(Mandatory=$true)][string]$AppDir,
+ [Parameter(Mandatory=$true)][string]$RestartExe,
+ [Parameter(Mandatory=$true)][int]$ParentPid,
+ [Parameter(Mandatory=$true)][string]$LogPath,
+ [Parameter(Mandatory=$true)][string]$ResultPath,
+ [switch]$NonInteractive, [string]$ExpectedVersion,
+ [Parameter(Mandatory=$true)][string]$ExpectedSha256
 )
-
-$ErrorActionPreference = "Stop"
-
-function Write-Log($msg) {
-    $time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-    Add-Content -Path $LogPath -Value "[$time] $msg" -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Stop'
+function Write-State([string]$State, [string]$Message) {
+ @{state=$State; status=$State; message=$Message} | ConvertTo-Json | Set-Content -LiteralPath "$ResultPath.tmp" -Encoding UTF8
+ Move-Item -LiteralPath "$ResultPath.tmp" -Destination $ResultPath -Force
+ Add-Content -LiteralPath $LogPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $State $Message"
 }
-
-Write-Log "--- Mask POS update execution started ---"
-Write-Log "PackageZip: $PackageZip"
-Write-Log "AppDir: $AppDir"
-Write-Log "RestartExe: $RestartExe"
-Write-Log "ParentPid: $ParentPid"
-
-# 1. Write initial status ready so the parent app knows it can safely exit
+function Assert-Child([string]$Root, [string]$Target) {
+ $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
+ $targetPath = [IO.Path]::GetFullPath($Target)
+ if (!$targetPath.StartsWith($rootPath, [StringComparison]::OrdinalIgnoreCase)) { throw "Path outside expected directory: $targetPath" }
+ if ((Test-Path -LiteralPath $targetPath) -and ((Get-Item -LiteralPath $targetPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Symbolic links and junctions are not supported: $targetPath" }
+}
+$AppDir = [IO.Path]::GetFullPath($AppDir)
+$RestartExe = [IO.Path]::GetFullPath($RestartExe)
+Assert-Child $AppDir $RestartExe
+if ([IO.Path]::GetFileName($RestartExe) -ne 'MaskPOS.exe') { throw 'Restart executable must be MaskPOS.exe' }
+$resultDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ResultPath))
+New-Item -ItemType Directory -Path $resultDir -Force | Out-Null
+New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($LogPath))) -Force | Out-Null
+$tempExtract = Join-Path ([IO.Path]::GetTempPath()) ('MaskPOS_Update_' + [guid]::NewGuid().ToString('N'))
+$backupDir = $null
+$changed = @()
+$updatedProcess = $null
+$protectedFiles = @('*.db', '*.db-*', '*.sqlite*', 'pos_config.json', 'cloudflare_pos_config.json', 'cloud_sync_device.json', 'config.json', 'maskpos.lock', 'cashier_recovery.json', 'pending_exchange_credit.json', '.restore_pending.json')
+$protectedDirs = @('backups', 'data', 'receipts', 'reports', 'update_backups', '__pycache__')
 try {
-    $resultDir = [System.IO.Path]::GetDirectoryName($ResultPath)
-    if (!(Test-Path $resultDir)) {
-        New-Item -ItemType Directory -Path $resultDir -Force | Out-Null
-    }
-    $state = @{ state = "ready"; status = "ready"; message = "Installer script running, waiting for parent." }
-    $state | ConvertTo-Json | Set-Content -Path $ResultPath -Encoding UTF8 -Force
-    Write-Log "Wrote ready status to $ResultPath"
+ if ($ExpectedSha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'A valid SHA-256 digest is required' }
+ if ((Get-FileHash -LiteralPath $PackageZip -Algorithm SHA256).Hash -ne $ExpectedSha256) { throw 'Update SHA-256 verification failed' }
+ Write-State 'ready' 'Verified package; waiting for Mask POS to close.'
+ $deadline = (Get-Date).AddSeconds(45)
+ while (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {
+  if ((Get-Date) -ge $deadline) { throw 'Mask POS did not close. No application files were replaced.' }
+  Start-Sleep -Milliseconds 250
+ }
+ if (Test-Path -LiteralPath (Join-Path $AppDir '.restore_pending.json')) { throw 'Complete the pending database restore before updating' }
+ New-Item -ItemType Directory -Path $tempExtract | Out-Null
+ Add-Type -AssemblyName System.IO.Compression.FileSystem
+ $archive = [IO.Compression.ZipFile]::OpenRead($PackageZip)
+ try {
+  foreach ($entry in $archive.Entries) {
+   Assert-Child $tempExtract (Join-Path $tempExtract $entry.FullName)
+   if (($entry.ExternalAttributes -shr 16 -band 0xF000) -eq 0xA000) { throw 'Archive contains a symbolic link' }
+  }
+ } finally { $archive.Dispose() }
+ Expand-Archive -LiteralPath $PackageZip -DestinationPath $tempExtract -Force
+ $source = $tempExtract
+ if (!(Test-Path -LiteralPath (Join-Path $source 'MaskPOS.exe'))) {
+  $directories = @(Get-ChildItem -LiteralPath $tempExtract -Directory)
+  if ($directories.Count -ne 1) { throw 'Cannot locate packaged application' }
+  $source = $directories[0].FullName
+ }
+ if (!(Test-Path -LiteralPath (Join-Path $source 'MaskPOS.exe')) -or !(Test-Path -LiteralPath (Join-Path $source '_internal'))) { throw 'Update package is missing the application or runtime directory' }
+ $backupRoot = Join-Path $AppDir 'update_backups'
+ Assert-Child $AppDir $backupRoot
+ $backupDir = Join-Path $backupRoot ('update_' + [guid]::NewGuid().ToString('N'))
+ New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+ $names = @(Get-ChildItem -LiteralPath $source -Force | Where-Object {
+  $item = $_
+  $excluded = $protectedDirs -contains $item.Name
+  foreach ($pattern in $protectedFiles) { if ($item.Name -like $pattern) { $excluded = $true } }
+  !$excluded
+ } | ForEach-Object { $_.Name })
+ # Finish every backup before replacing anything.
+ foreach ($name in $names) {
+  $target = Join-Path $AppDir $name
+  Assert-Child $AppDir $target
+  if (Test-Path -LiteralPath $target) { Copy-Item -LiteralPath $target -Destination (Join-Path $backupDir $name) -Recurse -Force }
+ }
+ foreach ($name in $names) {
+  $target = Join-Path $AppDir $name
+  Assert-Child $AppDir $target
+  $changed += $name
+  if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+  Copy-Item -LiteralPath (Join-Path $source $name) -Destination $target -Recurse -Force
+ }
+ $ackPath = Join-Path $resultDir 'startup_ack.json'
+ $nonce = [guid]::NewGuid().ToString('N')
+ $env:MASKPOS_UPDATE_ACK_PATH = $ackPath
+ $env:MASKPOS_UPDATE_NONCE = $nonce
+ try { $updatedProcess = Start-Process -FilePath $RestartExe -WorkingDirectory $AppDir -WindowStyle Hidden -PassThru }
+ finally {
+  Remove-Item Env:MASKPOS_UPDATE_ACK_PATH -ErrorAction SilentlyContinue
+  Remove-Item Env:MASKPOS_UPDATE_NONCE -ErrorAction SilentlyContinue
+ }
+ Write-State 'checking' 'Checking updated register startup.'
+ $deadline = (Get-Date).AddSeconds(90)
+ $healthy = $false
+ while ((Get-Date) -lt $deadline) {
+  $updatedProcess.Refresh()
+  if ($updatedProcess.HasExited) { throw 'Updated application exited before confirming startup' }
+  if (Test-Path -LiteralPath $ackPath) {
+   try {
+    $ack = Get-Content -LiteralPath $ackPath -Raw | ConvertFrom-Json
+    if ($ack.nonce -eq $nonce -and $ack.pid -eq $updatedProcess.Id -and (!$ExpectedVersion -or $ack.version -eq $ExpectedVersion)) { $healthy = $true; break }
+   } catch { }
+  }
+  Start-Sleep -Milliseconds 250
+ }
+ if (!$healthy) { throw 'Updated application did not confirm healthy startup' }
+ Write-State 'success' 'Update installed and startup verified.'
 } catch {
-    Write-Log "Failed to write initial state to ${ResultPath}: $_"
+ $message = $_.Exception.Message
+ if ($updatedProcess) {
+  $updatedProcess.Refresh()
+  if (!$updatedProcess.HasExited) { Stop-Process -Id $updatedProcess.Id -Force; $updatedProcess.WaitForExit() }
+ }
+ if ($changed.Count -and $backupDir) {
+  try {
+   foreach ($name in $changed) {
+    $target = Join-Path $AppDir $name
+    Assert-Child $AppDir $target
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+    $saved = Join-Path $backupDir $name
+    if (Test-Path -LiteralPath $saved) { Copy-Item -LiteralPath $saved -Destination $target -Recurse -Force }
+   }
+   $message += ' Previous application files were restored.'
+   Start-Process -FilePath $RestartExe -WorkingDirectory $AppDir -WindowStyle Hidden
+  } catch { $message += " Rollback needs attention: $($_.Exception.Message). Backup: $backupDir" }
+ }
+ Write-State 'failed' $message
+ throw $message
+} finally {
+ if (Test-Path -LiteralPath $tempExtract) {
+  Assert-Child ([IO.Path]::GetTempPath()) $tempExtract
+  Remove-Item -LiteralPath $tempExtract -Recurse -Force
+ }
 }
-
-# 2. Wait for parent process to exit
-Write-Log "Waiting for parent process $ParentPid to exit..."
-$timeout = 20 # seconds
-$elapsed = 0
-while ($elapsed -lt $timeout) {
-    $proc = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
-    if (!$proc) {
-        Write-Log "Parent process exited."
-        break
-    }
-    Start-Sleep -Seconds 1
-    $elapsed++
-}
-if ($elapsed -ge $timeout) {
-    Write-Log "Parent process did not exit in time. Proceeding anyway, but file replacement may fail."
-}
-
-# 3. Verify SHA-256 hash if provided
-if ($ExpectedSha256) {
-    Write-Log "Verifying SHA-256 integrity of zip package..."
-    $actualHash = (Get-FileHash -Path $PackageZip -Algorithm SHA256).Hash.ToLower()
-    if ($actualHash -ne $ExpectedSha256.ToLower()) {
-        $msg = "SHA-256 verification failed. Expected: $ExpectedSha256, Got: $actualHash"
-        Write-Log $msg
-        @{ state = "failed"; status = "failed"; message = $msg } | ConvertTo-Json | Set-Content -Path $ResultPath -Encoding UTF8 -Force
-        throw $msg
-    }
-    Write-Log "SHA-256 integrity verified successfully."
-}
-
-# 4. Extract update package
-$tempExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("MaskPOS_Update_" + [guid]::NewGuid().ToString("N"))
-Write-Log "Extracting update package to: $tempExtract"
-New-Item -ItemType Directory -Path $tempExtract -Force | Out-Null
-
-try {
-    Expand-Archive -LiteralPath $PackageZip -DestinationPath $tempExtract -Force
-} catch {
-    $msg = "Failed to extract update ZIP archive: $_"
-    Write-Log $msg
-    @{ state = "failed"; status = "failed"; message = $msg } | ConvertTo-Json | Set-Content -Path $ResultPath -Encoding UTF8 -Force
-    throw $msg
-}
-
-# 5. Locate source build folder containing MaskPOS.exe
-$source = $tempExtract
-if (Test-Path (Join-Path $tempExtract "MaskPOS.exe")) {
-    $source = $tempExtract
-} elseif (Test-Path (Join-Path $tempExtract "MaskPOS\MaskPOS.exe")) {
-    $source = Join-Path $tempExtract "MaskPOS"
-} else {
-    $dirs = Get-ChildItem -Path $tempExtract -Directory
-    if ($dirs.Count -eq 1) {
-        $source = $dirs[0].FullName
-    }
-}
-
-if (!(Test-Path (Join-Path $source "MaskPOS.exe"))) {
-    $msg = "Could not find MaskPOS.exe in the extracted package."
-    Write-Log $msg
-    @{ state = "failed"; status = "failed"; message = $msg } | ConvertTo-Json | Set-Content -Path $ResultPath -Encoding UTF8 -Force
-    throw $msg
-}
-Write-Log "Found update source directory: $source"
-
-# 6. Back up current installation
-$backupRoot = Join-Path $AppDir "update_backups"
-New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
-$backupDir = Join-Path $backupRoot ("update_backup_" + (Get-Date -Format "yyyyMMdd_HHmmss"))
-Write-Log "Creating backup of current version in: $backupDir"
-New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-
-foreach ($name in @("MaskPOS.exe", "_internal", "assets")) {
-    $existing = Join-Path $AppDir $name
-    if (Test-Path $existing) {
-        Move-Item -LiteralPath $existing -Destination (Join-Path $backupDir $name) -Force -ErrorAction SilentlyContinue
-    }
-}
-
-# 7. Copy new files using Robocopy (excluding databases and configurations)
-$protectedFiles = @(
-    "pos.db", "pos copy.db", "pos_backup_pre_overwrite.db",
-    "pos_config.json", "cloudflare_pos_config.json", "cloud_sync_device.json",
-    "config.json", "maskpos.lock", "cashier_recovery.json", "pending_exchange_credit.json"
-)
-$protectedDirs = @(
-    "backups", "data", "receipts", "reports", "update_backups", "__pycache__"
-)
-
-Write-Log "Running Robocopy to copy updated files..."
-$robocopyParams = @($source, $AppDir, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NP")
-if ($protectedDirs.Count -gt 0) {
-    $robocopyParams += "/XD"
-    $robocopyParams += $protectedDirs
-}
-if ($protectedFiles.Count -gt 0) {
-    $robocopyParams += "/XF"
-    $robocopyParams += $protectedFiles
-}
-
-& robocopy @robocopyParams
-$exitCode = $LASTEXITCODE
-Write-Log "Robocopy exited with code: $exitCode"
-
-if ($exitCode -ge 8) {
-    $msg = "Robocopy failed to copy update files (Exit Code: $exitCode)."
-    Write-Log $msg
-    # Try to restore backup on failure
-    Write-Log "Attempting to roll back backup..."
-    foreach ($name in @("MaskPOS.exe", "_internal", "assets")) {
-        $backed = Join-Path $backupDir $name
-        if (Test-Path $backed) {
-            Move-Item -LiteralPath $backed -Destination (Join-Path $AppDir $name) -Force -ErrorAction SilentlyContinue
-        }
-    }
-    @{ state = "failed"; status = "failed"; message = $msg } | ConvertTo-Json | Set-Content -Path $ResultPath -Encoding UTF8 -Force
-    throw $msg
-}
-
-# 8. Clean up temp extraction folder
-try {
-    Remove-Item -LiteralPath $tempExtract -Recurse -Force
-    Write-Log "Cleaned up temporary files."
-} catch {
-    Write-Log "Warning: Could not remove temporary folder: $_"
-}
-
-# 9. Update final result state and relaunch
-Write-Log "Relaunching updated Mask POS executable: $RestartExe"
-try {
-    @{ state = "running"; status = "success"; message = "Update applied successfully. Relaunching." } | ConvertTo-Json | Set-Content -Path $ResultPath -Encoding UTF8 -Force
-} catch {}
-
-Start-Process -FilePath $RestartExe -WorkingDirectory $AppDir
-Write-Log "--- Update installer completed successfully ---"

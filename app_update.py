@@ -14,7 +14,7 @@ from pathlib import Path
 import requests
 
 
-APP_VERSION = "3.16.9"
+APP_VERSION = "3.16.12"
 GITHUB_REPO = "dani01kh/mask-pos"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 INSTALLER_SCRIPT_NAME = "install_maskpos_update.ps1"
@@ -30,6 +30,7 @@ PROTECTED_FILES = {
     "maskpos.lock",
     "cashier_recovery.json",
     "pending_exchange_credit.json",
+    ".restore_pending.json",
 }
 PROTECTED_DIRS = {
     "backups",
@@ -43,6 +44,19 @@ PROTECTED_DIRS = {
 
 def current_version() -> str:
     return APP_VERSION
+
+
+def acknowledge_startup() -> Path | None:
+    """Tell the installer the updated register has initialized."""
+    nonce = os.environ.get("MASKPOS_UPDATE_NONCE", "")
+    target = os.environ.get("MASKPOS_UPDATE_ACK_PATH", "")
+    if not nonce or not target:
+        return None
+    path = Path(target)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps({"nonce": nonce, "pid": os.getpid(), "version": APP_VERSION}), encoding="utf-8")
+    os.replace(temporary, path)
+    return path
 
 
 def _version_parts(value: str) -> tuple:
@@ -123,7 +137,7 @@ def download_update(info: dict, progress=None) -> Path:
         raise RuntimeError("The selected GitHub update asset is not a ZIP file.")
     zip_path = update_dir / asset_name
     expected_sha256 = str(info.get("asset_sha256") or "").strip().lower()
-    if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise RuntimeError("GitHub returned an invalid SHA-256 digest for this update.")
 
     with requests.get(url, stream=True, timeout=30) as response:
@@ -302,6 +316,9 @@ def launch_installer(
     zip_path = Path(zip_path).resolve()
     app_dir_path = Path(app_dir).resolve()
     restart = Path(restart_exe or sys.executable).resolve()
+    expected_sha256 = str(expected_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise RuntimeError("A verified SHA-256 digest is required before installing an update.")
     _preflight_install(zip_path, app_dir_path, restart)
 
     update_root = _update_root()
@@ -340,10 +357,7 @@ def launch_installer(
     if expected_version:
         args.extend(["-ExpectedVersion", expected_version])
     expected_sha256 = str(expected_sha256 or "").strip().lower()
-    if expected_sha256:
-        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
-            raise RuntimeError("Invalid expected update SHA-256 value.")
-        args.extend(["-ExpectedSha256", expected_sha256])
+    args.extend(["-ExpectedSha256", expected_sha256])
 
     with open(process_log_path, "ab", buffering=0) as process_log:
         process = subprocess.Popen(

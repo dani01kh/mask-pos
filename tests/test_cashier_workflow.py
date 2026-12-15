@@ -15,6 +15,7 @@ class CashierWorkflowTests(unittest.TestCase):
             program = '''
 from pathlib import Path
 from unittest.mock import patch
+import json
 import os
 import sys
 import tkinter as tk
@@ -51,11 +52,18 @@ other = "2345678901234"
 backend.add_product("Same name", sell_price=5, stock_qty=2, barcode=legacy)
 backend.add_product("Same name", sell_price=7, stock_qty=1, barcode=other)
 backend.update_seasonal_sale_items({legacy: {"type": "price", "price": 4.50}}, enable=True)
+(base / "cashier_recovery.json").write_text(json.dumps({"active_cart": {"lines": [
+    {"product_id": None, "name": "Recovered item", "qty": 1, "price": 5, "is_quick": True},
+]}}), encoding="utf-8")
 ui = app.MaskPOS()
 app.print_configured_receipt = lambda *args, **kwargs: True
 ui.update_idletasks()
 cashier = ui.pages["CashierPage"]
 assert cashier._cashier_recovery_path.parent == base
+assert cashier.cart_lines[0]["name"] == "Recovered item"
+assert "Cart recovered" in cashier.cart_count_lbl.cget("text")
+cashier.cart_lines.clear()
+cashier.refresh_cart()
 
 def quick_item_dialog(typed_name, expected_name, navigate=0):
     bindings = {}
@@ -133,10 +141,42 @@ cashier.add_or_increment_quick_item("Manual item", 3.25)
 assert len(cashier.cart_lines) == 4, cashier.cart_lines
 assert cashier.cart_lines[2]["qty"] == 2, cashier.cart_lines
 
+def descendants(parent):
+    for child in parent.winfo_children():
+        yield child
+        yield from descendants(child)
+
+def press(parent, label):
+    next(w for w in descendants(parent) if isinstance(w, tk.Button) and w.cget("text") == label).invoke()
+
 cashier.primary_action_btn.invoke()
+assert cashier._stage == "cash"
+amount = next(w for w in descendants(cashier.cash_frame) if type(w) is tk.Entry)
+assert amount.get() == "23.75"
+amount.delete(0, tk.END)
+amount.insert(0, "30")
+press(cashier.cash_frame, "Exact Cash")
+assert amount.get() == "23.75"
+press(cashier.cash_frame, "Customer & Discounts")
 assert cashier._stage == "review"
 review = [cashier.review_tree.item(iid, "values") for iid in cashier.review_tree.get_children()]
 assert review[0][1] == "$4.50", review
+press(cashier.review_frame, "Order Discount")
+discount = ui.grab_current()
+entry = next(w for w in descendants(discount) if type(w) is tk.Entry)
+entry.delete(0, tk.END)
+entry.insert(0, "10")
+press(discount, "Apply")
+cashier.primary_action_btn.invoke()
+assert cashier._stage == "cash"
+amount = next(w for w in descendants(cashier.cash_frame) if type(w) is tk.Entry)
+assert amount.get() == f"{app.whole_money_round_up(23.75 * 0.9):.2f}"
+press(cashier.cash_frame, "Customer & Discounts")
+press(cashier.review_frame, "Order Discount")
+discount = ui.grab_current()
+entry = next(w for w in descendants(discount) if type(w) is tk.Entry)
+assert float(entry.get()) == 10
+press(discount, "Clear")
 cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
 assert not backend.list_quick_products(), "Payment preview created catalog rows"
@@ -166,10 +206,6 @@ missing_barcode = "9988776655443"
 backend.update_seasonal_sale_items({missing_barcode: {"type": "percent", "pct": 30}})
 app._seasonal_sale_manager_window(ui)
 manager = ui.grab_current()
-def descendants(parent):
-    for child in parent.winfo_children():
-        yield child
-        yield from descendants(child)
 widgets = list(descendants(manager))
 results = next(w for w in widgets if isinstance(w, ttk.Treeview) and "preview" in w["columns"])
 offers = next(w for w in widgets if isinstance(w, ttk.Treeview) and "offer" in w["columns"])
@@ -222,7 +258,6 @@ scan(third)
 assert sum(line["line_total"] for line in cashier.cart_lines) == 19.50
 cashier.checkout_customer = backend.upsert_customer("+96170123456", "Test Customer")
 cashier.primary_action_btn.invoke()
-cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
 widgets = list(descendants(cashier.cash_frame))
 next(w for w in widgets if isinstance(w, tk.Radiobutton) and w.cget("text") == "Partial payment").invoke()
@@ -233,14 +268,47 @@ cashier.primary_action_btn.invoke()
 assert not cashier.cart_lines, (cashier._stage, messages)
 assert backend.find_product_by_barcode(legacy)["stock_qty"] == 2
 assert backend.find_product_by_barcode(other)["stock_qty"] == 3
-accounts = ui._get_page("PartialPaymentsPage")
+assert "PartialPaymentsPage" not in ui._page_factories
+cashier.add_or_increment_quick_item("Catalog item", 3, same_code)
+cashier.primary_action_btn.invoke()
+assert cashier._stage == "cash"
+payment_panel = cashier.cash_frame
+cashier.partial_payments_btn.invoke()
+accounts = cashier.partial_payments_panel
+assert accounts.winfo_toplevel() is ui and accounts.winfo_manager() == "place"
+assert cashier.primary_action_btn.cget("state") == "disabled"
+assert cashier.cart_lines[0]["name"] == "Catalog item"
+accounts.query.insert(0, "Test Customer")
 accounts.refresh()
 uid, = accounts.table.get_children()
 assert accounts.table.item(uid, "values")[-1] == "$14.50"
-
-cashier.add_or_increment_quick_item("Catalog item", 3, same_code)
-cashier.primary_action_btn.invoke()
-cashier.primary_action_btn.invoke()
+accounts.table.selection_set(uid)
+accounts._select_account(None)
+accounts.amount.set("4.50")
+accounts.method.set("Whish")
+accounts.pay.invoke()
+assert accounts.table.item(uid, "values")[-1] == "$10.00"
+assert accounts.amount.get() == ""
+accounts.amount.set("10")
+accounts.method.set("Cash")
+accounts.pay.invoke()
+assert not accounts.table.get_children()
+assert "Remaining balance $0.00" in accounts.status.get(), accounts.status.get()
+assert len(accounts.history.get_children()) == 3
+assert accounts.undo.cget("state") == "normal"
+accounts.undo.invoke()
+assert "Payment undone." in accounts.status.get(), accounts.status.get()
+assert accounts.table.item(uid, "values")[-1] == "$10.00"
+assert len(accounts.history.get_children()) == 4
+accounts.amount.set("10")
+accounts.pay.invoke()
+accounts.settled.set(True)
+accounts.refresh()
+assert accounts.table.item(uid, "values")[-1] == "$0.00"
+press(accounts, "Back to Register")
+assert not accounts.winfo_manager()
+assert cashier._stage == "cash" and cashier.cash_frame is payment_panel
+assert cashier.primary_action_btn.cget("state") == "normal"
 cashier.primary_action_btn.invoke()
 assert not cashier.cart_lines
 assert backend.find_product_by_barcode(same_code)["category"] == "General"

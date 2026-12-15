@@ -91,7 +91,7 @@ _MANAGER_SESSIONS = {}
 _CASHIER_WRITES = {
     "/sales/create", "/returns/create", "/bons/create", "/customers/upsert",
     "/products/quick/resolve",
-    "/partial-payments/collect",
+    "/partial-payments/collect", "/partial-payments/reverse",
     "/shifts/open", "/shifts/close", "/shifts/close_with_takeout", "/cash_movements/record",
     "/employees/verify_pin", "/auth/challenge", "/auth/manager",
     "/analytics/send_daily_report_whatsapp", "/analytics/send_daily_report_email",
@@ -267,6 +267,11 @@ class BalancePaymentIn(BaseModel):
     amount: float
     method: str
     request_id: str
+
+class BalancePaymentReverseIn(BaseModel):
+    sale_uid: str
+    payment_request_id: str
+
 
 class SaleDeleteIn(BaseModel):
     sale_id: int
@@ -926,6 +931,17 @@ def api_collect_partial_payment(p: BalancePaymentIn):
         return {"account": account}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+@app.post("/partial-payments/reverse")
+def api_reverse_partial_payment(p: BalancePaymentReverseIn):
+    try:
+        account, reversal = L.reverse_partial_payment(p.sale_uid, p.payment_request_id)
+        if reversal:
+            _cloud_enqueue("create", "cash_movement", reversal["id"], reversal)
+        return {"account": account}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 @app.get("/sales/{sale_id}/receipt")
 def api_sale_receipt(sale_id: int):

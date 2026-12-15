@@ -12,6 +12,7 @@
   "store_line1": "Elysium",
   "store_line2": "Sports Wear",
   "store_subtitle": "Sports Wear",
+  "receipt_social_links": {"Instagram": "themaskwear", "Facebook": "themaskwear"},
   "seasonal_sales_map": {},
   "seasonal_sale_enabled": false,
   "bundle_offers_map": {},

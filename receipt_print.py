@@ -1,6 +1,7 @@
 import win32print
+from reportlab.graphics.barcode.qrencoder import QRCode, QRErrorCorrectLevel
 
-from backend import get_store_subtitle
+from backend import get_receipt_social_links, get_store_subtitle, receipt_social_caption
 from return_policy import return_policy_receipt_lines
 
 
@@ -77,6 +78,28 @@ def _payment_breakdown(sale) -> list[tuple[str, float]]:
         ("Credit Card", _note_float(notes, "PAYMENT_CARD")),
     ]
     return [(label, amount) for label, amount in parts if amount > 0.005]
+
+
+def _qr_raster(url: str) -> bytes:
+    """Pack a QR code and its quiet zone as an ESC/POS raster image."""
+    qr = QRCode(None, QRErrorCorrectLevel.M)
+    qr.addData(url)
+    qr.make()
+    modules = qr.getModuleCount()
+    scale = 4
+    border = 4 * scale
+    height = modules * scale + 2 * border
+    row_bytes = (height + 7) // 8
+    pixels = bytearray(row_bytes * height)
+    for row, modules_in_row in enumerate(qr.modules):
+        raster_row = bytearray(row_bytes)
+        for col, dark in enumerate(modules_in_row):
+            if dark:
+                x = border + col * scale
+                raster_row[x // 8] |= 0xF0 >> (x % 8)
+        offset = (border + row * scale) * row_bytes
+        pixels[offset:offset + scale * row_bytes] = raster_row * scale
+    return b"\x1d\x76\x30\x00" + row_bytes.to_bytes(2, "little") + height.to_bytes(2, "little") + bytes(pixels)
 
 
 def print_receipt(printer_name: str, shop_name: str, sale, items):
@@ -202,13 +225,21 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     lines.append("")
     lines.append("")
 
-    text = "\r\n".join(lines)
+    data = "\r\n".join(lines).encode("utf-8", errors="ignore")
+    social_links = get_receipt_social_links()
+    if social_links:
+        data += b"\x1b\x61\x01"  # Center the QR codes and captions.
+        for platform, url in social_links.items():
+            caption, handle = receipt_social_caption(platform, url)
+            text_lines = [caption, handle] if handle else [caption]
+            data += _qr_raster(url) + "\r\n".join(text_lines).encode("ascii") + b"\r\n\r\n"
+        data += b"\x1b\x61\x00\r\n"
 
     hPrinter = win32print.OpenPrinter(printer_name)
     try:
         win32print.StartDocPrinter(hPrinter, 1, ("Receipt", None, "RAW"))
         win32print.StartPagePrinter(hPrinter)
-        win32print.WritePrinter(hPrinter, text.encode("utf-8", errors="ignore"))
+        win32print.WritePrinter(hPrinter, data)
         win32print.EndPagePrinter(hPrinter)
         win32print.EndDocPrinter(hPrinter)
     finally:
