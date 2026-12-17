@@ -34,11 +34,12 @@ $updatedProcess = $null
 $protectedFiles = @('*.db', '*.db-*', '*.sqlite*', 'pos_config.json', 'cloudflare_pos_config.json', 'cloud_sync_device.json', 'config.json', 'maskpos.lock', 'cashier_recovery.json', 'pending_exchange_credit.json', '.restore_pending.json')
 $protectedDirs = @('backups', 'data', 'receipts', 'reports', 'update_backups', '__pycache__')
 try {
+ Write-State 'starting' 'Checking the update package.'
  if ($ExpectedSha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'A valid SHA-256 digest is required' }
  if ((Get-FileHash -LiteralPath $PackageZip -Algorithm SHA256).Hash -ne $ExpectedSha256) { throw 'Update SHA-256 verification failed' }
  Write-State 'ready' 'Verified package; waiting for Mask POS to close.'
  $deadline = (Get-Date).AddSeconds(45)
- while (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {
+ while ($ParentPid -gt 0 -and (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
   if ((Get-Date) -ge $deadline) { throw 'Mask POS did not close. No application files were replaced.' }
   Start-Sleep -Milliseconds 250
  }

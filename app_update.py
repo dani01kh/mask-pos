@@ -14,10 +14,11 @@ from pathlib import Path
 import requests
 
 
-APP_VERSION = "3.16.12"
+APP_VERSION = "3.16.13"
 GITHUB_REPO = "dani01kh/mask-pos"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 INSTALLER_SCRIPT_NAME = "install_maskpos_update.ps1"
+INSTALLER_READY_TIMEOUT = 120
 
 PROTECTED_FILES = {
     "pos.db",
@@ -334,7 +335,9 @@ def launch_installer(
 
     args = [
         _powershell_executable(),
+        "-NoLogo",
         "-NoProfile",
+        "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
         "-File",
@@ -372,22 +375,22 @@ def launch_installer(
             ),
         )
 
-    ready = False
-    # Windows PowerShell 5.1 can take several seconds to initialize on older
-    # store PCs or while antivirus scans the copied script.
-    deadline = time.time() + 15.0
-    while time.time() < deadline:
+    # Allow PowerShell to initialize and verify the ZIP while the register stays open.
+    deadline = time.monotonic() + INSTALLER_READY_TIMEOUT
+    marker = ""
+    message = ""
+    while True:
         if result_path.is_file():
             try:
                 # Windows PowerShell 5.1's `Set-Content -Encoding UTF8` writes
                 # a BOM. utf-8-sig accepts that output as well as BOM-less JSON.
                 state = json.loads(result_path.read_text(encoding="utf-8-sig")) or {}
                 marker = str(state.get("state") or state.get("status") or "").strip().lower()
+                message = str(state.get("message") or "").strip()
                 if marker in {"waiting_for_parent", "ready", "running"}:
-                    ready = True
                     break
                 if marker in {"failed", "error"}:
-                    raise RuntimeError(str(state.get("message") or "The update installer failed to start."))
+                    raise RuntimeError(message or "The update installer failed to start.")
             except RuntimeError:
                 raise
             except Exception:
@@ -403,17 +406,18 @@ def launch_installer(
                 f"The update installer exited before Mask POS closed (code {exit_code})."
                 + (f"\n\n{detail}" if detail else "")
             )
-        time.sleep(0.1)
-
-    if not ready:
-        try:
-            process.terminate()
-        except Exception:
-            pass
-        raise RuntimeError(
-            "The update installer did not confirm that it was ready. "
-            f"Mask POS stayed open. See {process_log_path}"
-        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            detail = f"\n\nLast installer status: {message}" if message else ""
+            raise RuntimeError(
+                f"The update installer did not become ready within {INSTALLER_READY_TIMEOUT} seconds. "
+                f"Mask POS stayed open.{detail}\n\nInstaller log: {process_log_path}"
+            )
+        time.sleep(min(0.1, remaining))
 
     return {
         "job_dir": str(job_dir),

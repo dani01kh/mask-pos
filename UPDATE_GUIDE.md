@@ -9,6 +9,13 @@ After that, future packaged releases can be installed from inside Mask POS:
 
 Settings -> App Updates -> Check for Updates
 
+If an older app says the installer did not confirm it was ready, use
+`MaskPOS-Update-Recovery.cmd` from the GitHub release. Open it while Mask POS
+is running so it can find the installed app. Close Mask POS normally when the
+recovery tool prompts you. If Mask POS is already closed, select the
+`MaskPOS.exe` you normally use. The tool reuses a verified download or
+downloads the latest release, then installs it and reopens the app.
+
 ## Release workflow
 
 1. Increase `APP_VERSION` in `app_update.py`.

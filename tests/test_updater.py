@@ -8,9 +8,47 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import app_update
 
 PROJECT = Path(__file__).resolve().parents[1]
 CSC = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+
+
+class InstallerHandoffTests(unittest.TestCase):
+    def test_waits_for_slow_installer_until_it_is_ready(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            installer = root / "installer.ps1"
+            installer.touch()
+            process = Mock()
+            process.poll.return_value = None
+            elapsed = 0
+
+            def wait(seconds):
+                nonlocal elapsed
+                elapsed += seconds
+                status = next(root.glob("job_*/powershell_output.log")).with_name("result.json")
+                if elapsed >= 20:
+                    status.write_text('{"state":"ready"}', encoding="utf-8-sig")
+                elif elapsed >= 5 and not status.exists():
+                    status.write_text('{"state":"starting"}', encoding="utf-8-sig")
+
+            clock = SimpleNamespace(monotonic=lambda: elapsed, sleep=wait, strftime=lambda _: "test")
+            with (
+                patch.object(app_update, "time", clock),
+                patch.object(app_update, "_update_root", return_value=root),
+                patch.object(app_update, "_preflight_install"),
+                patch.object(app_update, "_find_installer_script", return_value=installer),
+                patch.object(app_update, "_powershell_executable", return_value="powershell.exe"),
+                patch.object(app_update.subprocess, "Popen", return_value=process),
+            ):
+                result = app_update.launch_installer(root / "update.zip", str(root), expected_sha256="a" * 64)
+            self.assertGreaterEqual(elapsed, 20)
+            self.assertEqual(json.loads(Path(result["result_path"]).read_text(encoding="utf-8-sig"))["state"], "ready")
+            process.terminate.assert_not_called()
 
 
 @unittest.skipUnless(os.name == "nt" and CSC.exists(), "Windows C# compiler required")

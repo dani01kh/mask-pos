@@ -1940,9 +1940,10 @@ class MaskPOS(tk.Tk):
             try:
                 zip_path = app_update.download_update(info, progress=progress)
             except Exception as exc:
+                error = str(exc)
                 try:
-                    self.after(0, lambda: messagebox.showwarning("App update", f"Download failed.\n{exc}"))
-                    self.after(0, lambda: set_status(f"Download failed: {exc}"))
+                    self.after(0, lambda: messagebox.showwarning("App update", f"Download failed.\n{error}"))
+                    self.after(0, lambda: set_status(f"Download failed: {error}"))
                 except Exception:
                     pass
                 return
@@ -1954,24 +1955,24 @@ class MaskPOS(tk.Tk):
                 ):
                     set_status("Update downloaded but not installed.")
                     return
-                try:
-                    if backend_mode() != "connect":
-                        set_status("Creating a safety backup before updating...")
-                        if not backup_pos_db(upload_offsite=False):
-                            raise RuntimeError(
-                                "The safety backup could not be verified, so the update was cancelled. "
-                                "Your current app and database were not changed."
-                            )
+                waiting = tk.Toplevel(self)
+                waiting.title("Preparing update")
+                waiting.transient(self)
+                waiting.resizable(False, False)
+                waiting.protocol("WM_DELETE_WINDOW", lambda: None)
+                ttk.Label(waiting, text="Preparing the update. Mask POS will close when the installer is ready.",
+                          padding=(18, 12)).pack()
+                indicator = ttk.Progressbar(waiting, mode="indeterminate", length=320)
+                indicator.pack(padx=18, pady=(0, 14))
+                indicator.start()
+                waiting.grab_set()
 
-                    set_status("Installing update...")
-                    app_update.launch_installer(
-                        zip_path,
-                        BASE_DIR,
-                        restart_exe=sys.executable,
-                        parent_pid=os.getpid(),
-                        expected_version=str(info.get("version") or ""),
-                        expected_sha256=str(info.get("asset_sha256") or ""),
-                    )
+                def finish_install(error=None):
+                    if error is not None:
+                        waiting.destroy()
+                        set_status(f"Install failed: {error}")
+                        messagebox.showwarning("App update", f"Could not start installer.\n{error}", parent=self)
+                        return
                     try:
                         stop_backend()
                     except Exception:
@@ -1981,9 +1982,28 @@ class MaskPOS(tk.Tk):
                     except Exception:
                         pass
                     os._exit(0)
-                except Exception as exc:
-                    messagebox.showwarning("App update", f"Could not start installer.\n{exc}")
-                    set_status(f"Install failed: {exc}")
+
+                def prepare_install():
+                    try:
+                        if backend_mode() != "connect":
+                            self.after(0, set_status, "Creating a safety backup before updating...")
+                            if not backup_pos_db(upload_offsite=False):
+                                raise RuntimeError("The safety backup could not be verified.")
+                        self.after(0, set_status, "Waiting for the update installer...")
+                        app_update.launch_installer(
+                            zip_path,
+                            BASE_DIR,
+                            restart_exe=sys.executable,
+                            parent_pid=os.getpid(),
+                            expected_version=str(info.get("version") or ""),
+                            expected_sha256=str(info.get("asset_sha256") or ""),
+                        )
+                    except Exception as exc:
+                        self.after(0, finish_install, str(exc))
+                        return
+                    self.after(0, finish_install)
+
+                threading.Thread(target=prepare_install, daemon=True).start()
 
             try:
                 self.after(0, install_now)
