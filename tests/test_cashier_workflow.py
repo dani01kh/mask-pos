@@ -239,6 +239,9 @@ third = "1999876543210"
 backend.add_product("Bundle partner", sell_price=4, stock_qty=3, barcode=third)
 same_price_code = "1999876543211"
 backend.add_product("Same name", sell_price=5, stock_qty=0, barcode=same_price_code)
+second_group_codes = {"1999876543212", "1999876543213"}
+for code in second_group_codes:
+    backend.add_product("Another duplicate", sell_price=9, stock_qty=1, barcode=code)
 products = ui._get_page("ProductsPage")
 legacy_id = backend.find_product_by_barcode(legacy)["id"]
 products.prod_tree.selection_set(str(legacy_id))
@@ -248,31 +251,46 @@ merge = ui.grab_current()
 widgets = list(descendants(merge))
 entries = [w for w in widgets if isinstance(w, ttk.Entry)]
 group_name, group_price, primary_barcode, group_search = entries
-assert group_name.get() == "Same name" and group_price.get() == "5"
+results = next(w for w in widgets if isinstance(w, ttk.Treeview) and "stock" in w["columns"])
+assert any(isinstance(w, ttk.Scrollbar) for w in results.master.winfo_children()), "Result table is obscured by its container"
+groups = {root: set(results.get_children(root)) for root in results.get_children()}
+assert set(map(frozenset, groups.values())) == {frozenset({legacy, same_price_code}), frozenset(second_group_codes)}, groups
+assert group_search.get() == ""
+assert all(results.item(root, "open") for root in groups)
+assert len({results.item(root, "tags") for root in groups}) == 2
+matching_root = next(root for root, codes in groups.items() if codes == {legacy, same_price_code})
+results.selection_set(matching_root)
+results.event_generate("<<TreeviewSelect>>")
+components = next(w for w in widgets if isinstance(w, ttk.Treeview) and "quantity" in w["columns"])
+assert set(components.get_children()) == {legacy, same_price_code}
+assert set(results.selection()) == {legacy, same_price_code}
+assert results.item(matching_root, "text").startswith("☑")
+assert group_name.get() == "Same name" and group_price.get() == "5" and primary_barcode.get() == legacy
+results.selection_remove(same_price_code)
+results.event_generate("<<TreeviewSelect>>")
+assert set(components.get_children()) == {legacy}
+assert results.item(matching_root, "text").startswith("◩")
+results.selection_add(same_price_code)
+results.event_generate("<<TreeviewSelect>>")
+assert set(components.get_children()) == {legacy, same_price_code}
+press(merge, "All Duplicates")
+assert group_search.get() == "" and len(results.get_children()) == 2
+next(w for w in widgets if isinstance(w, tk.Checkbutton) and w.cget("text") == "Show only same-name, same-price sets").invoke()
+group_search.delete(0, tk.END)
+group_search.insert(0, other)
+assert {code for root in results.get_children() for code in results.get_children(root)} == {legacy, same_price_code, other}
+results.selection_add(other)
+results.event_generate("<<TreeviewSelect>>")
+assert set(components.get_children()) == {legacy, same_price_code, other}
 group_name.delete(0, tk.END)
 group_name.insert(0, "6602")
 group_price.delete(0, tk.END)
 group_price.insert(0, "7")
+primary_barcode.delete(0, tk.END)
 primary_barcode.insert(0, "6602")
-results = next(w for w in widgets if isinstance(w, ttk.Treeview) and "stock" in w["columns"])
-assert any(isinstance(w, ttk.Scrollbar) for w in results.master.winfo_children()), "Result table is obscured by its container"
-assert set(results.get_children()) == {legacy, same_price_code}
-assert group_search.get() == legacy
-results.selection_set(legacy)
-press(merge, "Add Matching Name & Price")
-components = next(w for w in widgets if isinstance(w, ttk.Treeview) and "quantity" in w["columns"])
-assert set(components.get_children()) == {legacy, same_price_code}
-press(merge, "All Duplicates")
-assert group_search.get() == "" and set(results.get_children()) == {legacy, same_price_code}
-next(w for w in widgets if isinstance(w, tk.Checkbutton) and w.cget("text") == "Same name and price only").invoke()
-group_search.delete(0, tk.END)
-group_search.insert(0, other)
-assert set(results.get_children()) == {legacy, same_price_code, other}
-results.selection_set(other)
-press(merge, "Add")
-assert set(components.get_children()) == {legacy, same_price_code, other}
-next(w for w in widgets if isinstance(w, tk.Button) and w.cget("text") == "Save Group").invoke()
+press(merge, "Merge Selected")
 assert len(backend.get_saved_offer_definitions("catalog_groups")) == 1
+assert {code for root in results.get_children() for code in results.get_children(root)} == second_group_codes
 merge.destroy()
 scan(legacy)
 scan("6602")
@@ -379,6 +397,6 @@ ui.destroy()
 backend.stop_backend()
 '''
             result = subprocess.run([sys.executable, "-B", "-c", program, directory], cwd=project, env=env,
-                                    capture_output=True, text=True, timeout=45,
+                                    capture_output=True, text=True, timeout=90,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

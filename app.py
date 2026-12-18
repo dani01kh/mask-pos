@@ -18205,13 +18205,19 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
 
     win = tk.Toplevel(parent)
     win.title(title)
-    win.geometry("1060x720")
-    win.minsize(850, 620)
+    if merging:
+        width = max(850, min(1180, win.winfo_screenwidth() - 60))
+        height = max(590, min(800, win.winfo_screenheight() - 80))
+        win.geometry(f"{width}x{height}")
+        win.minsize(850, 590)
+    else:
+        win.geometry("1060x720")
+        win.minsize(850, 620)
     win.transient(parent.winfo_toplevel())
     win.grab_set()
     card = Card(win, padx=16, pady=14)
     card.pack(fill="both", expand=True, padx=12, pady=12)
-    description = ("Link the barcodes you choose to one selling price. At checkout, stock comes from the linked item with the most available."
+    description = ("Click a highlighted set to select its barcodes. Click individual rows to include or exclude them, then set the price and merge."
                    if merging else "Pick the products and quantities required for one bundle, then set its total price.")
     HeaderBar(card.inner, title, description).pack(anchor="w", fill="x", pady=(0, 10))
     content = tk.Frame(card.inner, bg=UI.CARD)
@@ -18262,7 +18268,7 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
         ttk.Entry(search_row, textvariable=quantity, width=5).pack(side="left", padx=(0, 6))
     filter_row = tk.Frame(right, bg=UI.CARD)
     filter_row.pack(fill="x", pady=(0, 6))
-    tk.Checkbutton(filter_row, text="Same name and price only" if merging else "Same names only",
+    tk.Checkbutton(filter_row, text="Show only same-name, same-price sets" if merging else "Same names only",
                    variable=same_names, bg=UI.CARD).pack(side="left")
     if merging:
         def show_all_duplicates():
@@ -18291,9 +18297,29 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
 
     results = make_tree((("name", "Matching products" if merging else "Product", 190),
                          ("price", "Price", 68), ("barcode", "Barcode", 128), ("stock", "Stock", 55)),
-                        "extended", 8)
-    selected = make_tree((("name", "Products in this group" if merging else "Products in this bundle", 250),
-                          ("barcode", "Barcode", 128), ("quantity", "Qty", 55)), "browse", 4)
+                        "extended", 11 if merging else 8)
+    if merging:
+        results.configure(show="tree headings", displaycolumns=("price", "barcode", "stock"))
+        results.heading("#0", text="Duplicate sets and products", anchor="w")
+        results.column("#0", width=250, stretch=True)
+        for suffix, header_color, item_color in (("blue", "#dbeafe", "#eff6ff"),
+                                                  ("green", "#dcfce7", "#f0fdf4")):
+            results.tag_configure(f"set_{suffix}", background=header_color, font=("Segoe UI", 10, "bold"))
+            results.tag_configure(f"item_{suffix}", background=item_color)
+    selected = make_tree((("name", "Selected barcodes" if merging else "Products in this bundle", 250),
+                          ("barcode", "Barcode", 128), ("quantity", "Stock" if merging else "Qty", 55)),
+                         "browse", 3 if merging else 4)
+
+    def update_merge_marks():
+        for group_id in results.get_children():
+            codes = results.get_children(group_id)
+            selected_count = sum(code in components for code in codes)
+            mark = "☑" if selected_count == len(codes) else ("◩" if selected_count else "☐")
+            label = results.item(group_id, "values")[0]
+            results.item(group_id, text=f"{mark} {label} ({len(codes)} barcodes)")
+            for code in codes:
+                mark = "☑" if code in components else "☐"
+                results.item(code, text=f"{mark} {catalog[code]['name']}")
 
     def refresh_results(*_args):
         tokens = search.get().strip().casefold().split()
@@ -18301,6 +18327,38 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
         results.delete(*results.get_children())
         exact_key = match_key(catalog[exact]) if exact else None
         exact_name = catalog_name_key(catalog[exact]["name"]) if exact else None
+        if merging:
+            # Keep every matching set expanded together and exclude items which
+            # already belong to another saved merge.
+            reserved = {code for key, record in records.items() if key != active_key for code in record["items"]}
+            groups = {}
+            for code, row in ordered_catalog:
+                if code in reserved:
+                    continue
+                groups.setdefault(catalog_duplicate_key(row), []).append((code, row))
+            displayed_sets = 0
+            for index, (key, members) in enumerate(groups.items()):
+                if same_names.get() and len(members) < 2 and not any(code in components for code, _ in members):
+                    continue
+                if exact and not (key == exact_key or (not same_names.get() and key[0] == exact_name)):
+                    continue
+                if not exact and tokens and not any(all(token in f"{row['name']} {code}".casefold() for token in tokens)
+                                                     for code, row in members):
+                    continue
+                group_id = f"set:{index}"
+                shade = "blue" if displayed_sets % 2 == 0 else "green"
+                displayed_sets += 1
+                group_name = members[0][1]["name"]
+                results.insert("", tk.END, iid=group_id, text=f"{group_name} ({len(members)} barcodes)",
+                               values=(group_name, money(key[1]), "", sum(int(row["stock_qty"]) for _, row in members)),
+                               open=True, tags=(f"set_{shade}",))
+                for code, row in members:
+                    results.insert(group_id, tk.END, iid=code, text=row["name"],
+                                   values=(row["name"], money(row["sell_price"]), code, row["stock_qty"]),
+                                   tags=(f"item_{shade}",))
+            results.selection_set([code for code in components if results.exists(code)])
+            update_merge_marks()
+            return
         for code, row in ordered_catalog:
             key = match_key(row)
             if same_names.get() and not exact and names[key] < 2:
@@ -18323,7 +18381,59 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
         selected.delete(*selected.get_children())
         for code, count in components.items():
             label = row_get(catalog.get(code), "name", "Product unavailable")
-            selected.insert("", tk.END, iid=code, values=(label, code, count))
+            value = row_get(catalog.get(code), "stock_qty", "—") if merging else count
+            selected.insert("", tk.END, iid=code, values=(label, code, value))
+
+    def select_merge_items(_event=None):
+        if not merging:
+            return
+        visible = [code for group_id in results.get_children() for code in results.get_children(group_id)]
+        chosen = set()
+        for iid in results.selection():
+            if iid in catalog:
+                chosen.add(iid)
+            else:
+                chosen.update(results.get_children(iid))
+        before = set(components)
+        for code in visible:
+            if code in chosen:
+                components[code] = 1
+            else:
+                components.pop(code, None)
+        # Select the individual barcode rows when a set header is clicked.
+        if set(results.selection()) != chosen:
+            results.selection_set([code for code in visible if code in chosen])
+        available = [code for code in components if code in catalog]
+        if available:
+            preferred = max(available, key=lambda code: int(catalog[code]["stock_qty"]))
+            if not active_key and (not before or not before.intersection(components)):
+                name.set(catalog[preferred]["name"])
+                price.set(money(whole_money_round_up(catalog[preferred]["sell_price"])).lstrip("$"))
+                primary.set(preferred)
+            elif not primary.get().strip() or (primary.get() in catalog and primary.get() not in components):
+                primary.set(preferred)
+        elif not active_key:
+            for value in (name, price, primary):
+                value.set("")
+        refresh_components()
+        update_merge_marks()
+        if before != set(components) or components:
+            status.set(f"{len(components)} barcode(s) selected")
+
+    def click_merge_item(event):
+        iid = results.identify_row(event.y)
+        if not iid or results.identify_region(event.x, event.y) not in ("tree", "cell"):
+            return None
+        if "indicator" in results.identify_element(event.x, event.y):
+            return None
+        codes = [iid] if iid in catalog else list(results.get_children(iid))
+        if all(code in results.selection() for code in codes):
+            results.selection_remove(codes)
+        else:
+            results.selection_add(codes)
+        results.focus(iid)
+        results.focus_set()
+        return "break"
 
     def add_component(_event=None, *, matching_name=False):
         choice = results.selection()
@@ -18333,7 +18443,7 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
             selected_key = match_key(catalog[choice[0]])
             choice = [code for code, row in catalog.items() if match_key(row) == selected_key]
         try:
-            count = 1 if merging else int(quantity.get())
+            count = int(quantity.get())
             if not 1 <= count <= 999:
                 raise ValueError()
         except ValueError:
@@ -18341,13 +18451,6 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
             return "break"
         for code in choice:
             components[code] = count
-        if merging and not primary.get().strip():
-            preferred = max(choice, key=lambda code: int(catalog[code]["stock_qty"]))
-            primary.set(preferred)
-            if not name.get().strip():
-                name.set(catalog[preferred]["name"])
-            if not price.get().strip():
-                price.set(money(whole_money_round_up(catalog[preferred]["sell_price"])).lstrip("$"))
         refresh_components()
         entry.focus_set()
         return "break"
@@ -18355,6 +18458,8 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
     def remove_component():
         for code in selected.selection():
             components.pop(code, None)
+            if merging and results.exists(code):
+                results.selection_remove(code)
         refresh_components()
 
     def refresh_saved():
@@ -18377,6 +18482,10 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
         components.clear()
         components.update(record["items"])
         refresh_components()
+        if merging:
+            search.set("")
+            refresh_results()
+            merge_button.configure(text="Save Merge")
 
     def start_new():
         nonlocal active_key
@@ -18384,14 +18493,24 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
         saved.selection_remove(*saved.selection())
         for value in (name, price, primary):
             value.set("")
-        search.set("")
         components.clear()
         refresh_components()
+        if merging:
+            same_names.set(True)
+        search.set("")
+        refresh_results()
+        if merging:
+            merge_button.configure(text="Merge Selected")
+            status.set("")
         entry.focus_set()
 
     def save():
         nonlocal records, active_key
         try:
+            if merging:
+                select_merge_items()
+                if len(components) < 2:
+                    raise ValueError("Select at least two barcodes to merge.")
             record = {"name": name.get(), "price": sale_price(price.get().strip()), "items": dict(components)}
             if merging:
                 code = primary.get().strip()
@@ -18403,6 +18522,8 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
             key = active_key or uuid.uuid4().hex
             records = _save_offer_ui(win, lambda: save_offer_definition(field, key, record))
             active_key = key
+            if merging:
+                start_new()
             refresh_saved()
             status.set(f"Saved {record['name']}")
         except Exception as exc:
@@ -18423,30 +18544,28 @@ def _offer_definition_window(parent, field, *, selected_barcode=""):
 
     GhostButton(left_actions, "New", start_new).pack(side="left")
     GhostButton(left_actions, "Remove", remove_saved).pack(side="right")
-    GhostButton(search_row, "Add", add_component).pack(side="right", padx=(6, 0))
-    GhostButton(filter_row, "Add Matching Name & Price" if merging else "Add Same Name",
-                lambda: add_component(matching_name=True)).pack(side="right")
+    if not merging:
+        GhostButton(search_row, "Add", add_component).pack(side="right", padx=(6, 0))
+        GhostButton(filter_row, "Add Same Name", lambda: add_component(matching_name=True)).pack(side="right")
     same_names.trace_add("write", refresh_results)
     GhostButton(actions, "Remove Product", remove_component).pack(side="left")
-    PrimaryButton(actions, "Save Group" if merging else "Save Bundle", save).pack(side="right")
+    merge_button = PrimaryButton(actions, "Merge Selected" if merging else "Save Bundle", save)
+    merge_button.pack(side="right")
     saved.bind("<<TreeviewSelect>>", load_selected)
-    results.bind("<Double-1>", add_component)
-    entry.bind("<Return>", add_component)
-    entry.bind("<KP_Enter>", add_component)
+    if merging:
+        results.bind("<Button-1>", click_merge_item)
+        results.bind("<<TreeviewSelect>>", select_merge_items)
+        entry.bind("<Return>", lambda _event: refresh_results())
+        entry.bind("<KP_Enter>", lambda _event: refresh_results())
+    else:
+        results.bind("<Double-1>", add_component)
+        entry.bind("<Return>", add_component)
+        entry.bind("<KP_Enter>", add_component)
     search.trace_add("write", refresh_results)
-    if merging and selected_barcode in catalog:
-        product = catalog[selected_barcode]
-        name.set(str(product["name"]))
-        price.set(money(whole_money_round_up(product["sell_price"])).lstrip("$"))
-        search.set(selected_barcode)
     refresh_saved()
-    if merging and selected_barcode:
-        existing_key = next((key for key, record in records.items()
-                             if selected_barcode in record["items"] or selected_barcode == record.get("primary_barcode")), None)
-        if existing_key is not None:
-            saved.selection_set(existing_key)
-            load_selected()
     refresh_results()
+    if merging and results.exists(selected_barcode):
+        results.see(selected_barcode)
     entry.focus_set()
 
 
