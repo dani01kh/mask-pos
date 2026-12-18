@@ -152,25 +152,27 @@ def press(parent, label):
 cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
 amount = next(w for w in descendants(cashier.cash_frame) if type(w) is tk.Entry)
-assert amount.get() == "23"
+assert amount.get() == "23.00"
 amount.delete(0, tk.END)
 amount.insert(0, "30")
 press(cashier.cash_frame, "Exact Cash")
-assert amount.get() == "23"
+assert amount.get() == "23.00"
 press(cashier.cash_frame, "Customer & Discounts")
 assert cashier._stage == "review"
 review = [cashier.review_tree.item(iid, "values") for iid in cashier.review_tree.get_children()]
-assert review[0][1] == "$9 / 2", review
+assert review[0][1] == "$5.00" and review[0][-1] == "$9.00", review
 press(cashier.review_frame, "Order Discount")
 discount = ui.grab_current()
 entry = next(w for w in descendants(discount) if type(w) is tk.Entry)
 entry.delete(0, tk.END)
 entry.insert(0, "10")
 press(discount, "Apply")
+discounted_review = [cashier.review_tree.item(iid, "values")[-1] for iid in cashier.review_tree.get_children()]
+assert discounted_review == ["$8.22", "$6.39", "$3.65", "$2.74"], discounted_review
 cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
 amount = next(w for w in descendants(cashier.cash_frame) if type(w) is tk.Entry)
-assert amount.get() == str(int(app.whole_money_round_up(23 * 0.9)))
+assert amount.get() == f"{app.whole_money_round_up(23 * 0.9):.2f}"
 press(cashier.cash_frame, "Customer & Discounts")
 press(cashier.review_frame, "Order Discount")
 discount = ui.grab_current()
@@ -226,6 +228,8 @@ assert cashier.cart_lines[-1]["line_total"] == 6
 scan("2*")
 scan(other)
 assert cashier.cart_lines[-1]["line_total"] == 17
+discounted = cashier.tree.item(cashier.tree.get_children()[-1], "values")
+assert "WAS $7.00" in discounted[0] and discounted[1] == "$5.67" and discounted[-1] == "$17.00", discounted
 
 cashier.cart_lines.clear()
 backend.set_seasonal_sale_enabled(False)
@@ -233,20 +237,40 @@ backend.adjust_stock(backend.find_product_by_barcode(legacy)["id"], 2)
 backend.adjust_stock(backend.find_product_by_barcode(other)["id"], 5)
 third = "1999876543210"
 backend.add_product("Bundle partner", sell_price=4, stock_qty=3, barcode=third)
-app._offer_definition_window(ui, "catalog_groups")
+same_price_code = "1999876543211"
+backend.add_product("Same name", sell_price=5, stock_qty=0, barcode=same_price_code)
+products = ui._get_page("ProductsPage")
+legacy_id = backend.find_product_by_barcode(legacy)["id"]
+products.prod_tree.selection_set(str(legacy_id))
+products.on_select(None)
+press(products, "Merge Items")
 merge = ui.grab_current()
 widgets = list(descendants(merge))
 entries = [w for w in widgets if isinstance(w, ttk.Entry)]
 group_name, group_price, primary_barcode, group_search = entries
+assert group_name.get() == "Same name" and group_price.get() == "5"
+group_name.delete(0, tk.END)
 group_name.insert(0, "6602")
+group_price.delete(0, tk.END)
 group_price.insert(0, "7")
 primary_barcode.insert(0, "6602")
 results = next(w for w in widgets if isinstance(w, ttk.Treeview) and "stock" in w["columns"])
-assert set(results.get_children()) == {legacy, other}
-group_search.insert(0, legacy)
-assert set(results.get_children()) == {legacy, other}
+assert any(isinstance(w, ttk.Scrollbar) for w in results.master.winfo_children()), "Result table is obscured by its container"
+assert set(results.get_children()) == {legacy, same_price_code}
+assert group_search.get() == legacy
 results.selection_set(legacy)
-press(merge, "Add Same Name")
+press(merge, "Add Matching Name & Price")
+components = next(w for w in widgets if isinstance(w, ttk.Treeview) and "quantity" in w["columns"])
+assert set(components.get_children()) == {legacy, same_price_code}
+press(merge, "All Duplicates")
+assert group_search.get() == "" and set(results.get_children()) == {legacy, same_price_code}
+next(w for w in widgets if isinstance(w, tk.Checkbutton) and w.cget("text") == "Same name and price only").invoke()
+group_search.delete(0, tk.END)
+group_search.insert(0, other)
+assert set(results.get_children()) == {legacy, same_price_code, other}
+results.selection_set(other)
+press(merge, "Add")
+assert set(components.get_children()) == {legacy, same_price_code, other}
 next(w for w in widgets if isinstance(w, tk.Button) and w.cget("text") == "Save Group").invoke()
 assert len(backend.get_saved_offer_definitions("catalog_groups")) == 1
 merge.destroy()
@@ -337,6 +361,20 @@ press(products, "Add Stock to Existing Product")
 assert backend.find_product_by_barcode(stock_code)["stock_qty"] == 1
 assert backend.find_product_by_barcode("8888888888882")["stock_qty"] == 0
 assert len(backend.list_products("Restock example")) == 2
+products.prod_tree.selection_set(str(backend.find_product_by_barcode(stock_code)["id"]))
+products.on_select(None)
+with (patch.object(app.simpledialog, "askinteger", return_value=2),
+      patch.object(app, "print_configured_barcodes", return_value=True) as printer):
+    press(products, "Print Barcode")
+    assert backend.find_product_by_barcode(stock_code)["stock_qty"] == 1
+    assert printer.call_args.args[0][0]["qty"] == 2
+    press(products, "Print + Add Stock")
+    assert backend.find_product_by_barcode(stock_code)["stock_qty"] == 3
+with (patch.object(app.simpledialog, "askinteger", return_value=2),
+      patch.object(app, "print_configured_barcodes", return_value=False),
+      patch.object(messagebox, "showwarning")):
+    press(products, "Print + Add Stock")
+    assert backend.find_product_by_barcode(stock_code)["stock_qty"] == 3
 ui.destroy()
 backend.stop_backend()
 '''
