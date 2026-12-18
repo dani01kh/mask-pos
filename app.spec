@@ -83,6 +83,10 @@ hiddenimports += [
     "server",
     "daily_report",
     "supabase_sync",
+    "pos_storage",
+    "pos_security",
+    "db_recovery",
+    "money",
     # "server_new",  # only if it exists in your project
 ]
 

@@ -13,7 +13,10 @@ This module exposes the SAME function names as pos_logic.py so app.py can stay m
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import os
+import secrets
 import subprocess
 import re
 import shutil
@@ -22,6 +25,10 @@ import time
 import threading
 import socket
 import uuid
+from urllib.parse import urlsplit, urlunsplit
+import pos_security as security
+import pos_storage
+import pos_offers
 
 try:
     import supabase_sync
@@ -42,9 +49,12 @@ def _no_window_kwargs():
     return {}
 from pathlib import Path
 from typing import Tuple
+from return_policy import normalize_return_window_days
 
 def _runtime_base_dir() -> Path:
     """Folder where persistent files (pos.db, pos_config.json) should live."""
+    if os.environ.get("MASKPOS_DATA_DIR"):
+        return Path(os.environ["MASKPOS_DATA_DIR"]).expanduser().resolve()
     try:
         if getattr(sys, "frozen", False):
             return Path(sys.executable).resolve().parent
@@ -67,9 +77,13 @@ _MODE = "standalone"   # standalone | host | connect | cloud
 BASE_URL = ""          # http://IP:PORT
 _SERVER_PROC = None    # subprocess.Popen for host mode
 _SERVER_THREAD = None  # threading.Thread for host mode when frozen
+_SERVER_INSTANCE = None
 
-# Simple guard for modes that can write to the shared/cloud data.
-MODE_ADMIN_PASSWORD = os.environ.get("MASKPOS_ADMIN_PASSWORD", "1234")
+# First-run password for manager-only screens. Once changed in Settings, only a
+# salted hash is kept in pos_config.json (never the password itself).
+DEFAULT_MANAGER_PASSWORD = os.environ.get("MASKPOS_ADMIN_PASSWORD") or "1234"
+MANAGER_PASSWORD_ROUNDS = 240_000
+_MANAGER_SESSION = ""
 
 # Connection monitoring (JOIN/connect mode)
 _CONNECTED = True
@@ -113,7 +127,41 @@ def supabase_emergency_enabled() -> bool:
 
 
 def verify_mode_admin_password(password: str) -> bool:
-    return str(password or "") == MODE_ADMIN_PASSWORD
+    global _MANAGER_SESSION
+    password = str(password or "")
+    if _MODE == "connect":
+        try:
+            challenge = _http().post(BASE_URL + "/auth/challenge", json={})
+            rounds = int(challenge["rounds"])
+            if not 100_000 <= rounds <= 1_000_000:
+                return False
+            digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(challenge["salt"]), rounds).hex()
+            proof = hmac.new(digest.encode(), challenge["challenge"].encode(), hashlib.sha256).hexdigest()
+            result = _http().post(BASE_URL + "/auth/manager", json={"challenge": challenge["challenge"], "proof": proof})
+            _MANAGER_SESSION = str(result.get("session") or "")
+            return bool(_MANAGER_SESSION)
+        except Exception:
+            _MANAGER_SESSION = ""
+            return False
+    if not security.attempt_allowed("local-manager"):
+        return False
+    cfg = _load_config()
+    salt_hex = str(cfg.get("manager_password_salt") or "").strip()
+    expected_hex = str(cfg.get("manager_password_hash") or "").strip()
+    if salt_hex and expected_hex:
+        try:
+            actual = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex),
+                MANAGER_PASSWORD_ROUNDS,
+            ).hex()
+            ok = hmac.compare_digest(actual, expected_hex)
+            security.record_attempt("local-manager", ok)
+            return ok
+        except (TypeError, ValueError):
+            return False
+    ok = bool(DEFAULT_MANAGER_PASSWORD) and hmac.compare_digest(password, DEFAULT_MANAGER_PASSWORD)
+    security.record_attempt("local-manager", ok)
+    return ok
 
 
 def _set_connected(v: bool) -> None:
@@ -153,6 +201,9 @@ def _heartbeat_loop() -> None:
                 return
         try:
             j = http.get(BASE_URL + "/health", timeout=1.2)
+            if not j.get("auth_required"):
+                raise RuntimeError("The Host must be upgraded before this terminal can connect securely.")
+            http.get(BASE_URL + "/debug/base_dir", timeout=1.2)
             _set_connected(bool(j.get("ok")))
         except Exception:
             _set_connected(False)
@@ -421,27 +472,33 @@ def discover_hosts_scan_http(port: int = 8000, timeout_sec: float = 0.35, max_se
     return found
 
 def _load_config() -> dict:
-    if CONFIG_PATH.exists():
-        try:
-            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+    return security.ConfigSnapshot(security.read_config(BASE_DIR))
 
 
 def _save_config(cfg: dict) -> None:
-    tmp_path = CONFIG_PATH.with_name(
-        f"{CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    )
-    try:
-        tmp_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-        os.replace(tmp_path, CONFIG_PATH)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
+    security.save_snapshot(BASE_DIR, cfg)
+
+
+def change_mode_admin_password(old_password: str, new_password: str) -> tuple[bool, str]:
+    """Change the local manager password after verifying the current one."""
+    if _MODE == "connect":
+        return False, "Change the manager password on the Host PC."
+    if not verify_mode_admin_password(old_password):
+        return False, "The current password is incorrect."
+    new_password = str(new_password or "")
+    if len(new_password) < 4:
+        return False, "The new password must be at least 4 characters."
+
+    salt = secrets.token_bytes(16)
+    password_hash = hashlib.pbkdf2_hmac(
+        "sha256", new_password.encode("utf-8"), salt, MANAGER_PASSWORD_ROUNDS,
+    ).hex()
+    cfg = _load_config()
+    cfg["manager_password_salt"] = salt.hex()
+    cfg["manager_password_hash"] = password_hash
+    cfg.pop("manager_password", None)
+    _save_config(cfg)
+    return True, "Manager password changed."
 
 
 def get_ai_assistant_config() -> dict:
@@ -555,6 +612,7 @@ def get_daily_report_email_config() -> dict:
     }
 
 
+
 def set_daily_report_email_config(
     enabled=True,
     recipients=None,
@@ -592,35 +650,105 @@ def set_daily_report_email_config(
 
 def get_whatsapp_config() -> dict:
     cfg = _load_config()
-    recipients = cfg.get("whatsapp_recipients") or []
-    if isinstance(recipients, str):
-        recipients = [r.strip() for r in re.split(r"[,\s;]+", recipients) if r.strip()]
+    recipients = _split_whatsapp_recipients(cfg.get("whatsapp_recipients") or [])
     return {
         "enabled": bool(cfg.get("whatsapp_enabled", False)),
         "phone_number_id": str(cfg.get("whatsapp_phone_number_id") or "").strip(),
+        "sender_phone": str(cfg.get("whatsapp_sender_phone") or "").strip(),
         "access_token": str(cfg.get("whatsapp_access_token") or "").strip(),
         "recipients": recipients,
+        "fallback_recipients": _split_whatsapp_recipients(cfg.get("whatsapp_fallback_recipients") or []),
+        "send_time": normalize_daily_report_send_time(cfg.get("daily_report_send_time") or "19:50"),
+        "last_sent_date": str(cfg.get("daily_report_whatsapp_last_sent_date") or "").strip(),
+        "last_sent_at": str(cfg.get("daily_report_whatsapp_last_sent_at") or "").strip(),
+        "last_sent_source": str(cfg.get("daily_report_whatsapp_last_sent_source") or "").strip(),
+        "last_auto_sent_date": str(cfg.get("daily_report_whatsapp_last_auto_sent_date") or "").strip(),
+        "last_auto_sent_at": str(cfg.get("daily_report_whatsapp_last_auto_sent_at") or "").strip(),
     }
 
 
-def set_whatsapp_config(enabled=False, phone_number_id="", access_token="", recipients=None) -> None:
+
+def _split_whatsapp_recipients(value) -> list[str]:
+    if isinstance(value, (list, tuple, set)):
+        raw = []
+        for item in value:
+            raw.extend(re.split(r"[,;\r\n]+", str(item or "")))
+    else:
+        raw = re.split(r"[,;\r\n]+", str(value or ""))
+    recipients = []
+    seen = set()
+    for item in raw:
+        phone = re.sub(r"\D", "", str(item or ""))
+        if not phone or phone in seen:
+            continue
+        seen.add(phone)
+        recipients.append(phone)
+    return recipients
+
+
+def set_whatsapp_config(
+    enabled=False,
+    phone_number_id="",
+    access_token="",
+    recipients=None,
+    send_time="19:50",
+    fallback_recipients=None,
+    sender_phone=None,
+) -> None:
     cfg = _load_config()
     cfg["whatsapp_enabled"] = bool(enabled)
     cfg["whatsapp_phone_number_id"] = str(phone_number_id or "").strip()
     if access_token is not None:
         cfg["whatsapp_access_token"] = str(access_token or "").strip()
-    
-    if isinstance(recipients, str):
-        processed = [r.strip() for r in re.split(r"[,\s;]+", recipients) if r.strip()]
-    elif isinstance(recipients, list):
-        processed = [str(r).strip() for r in recipients if str(r).strip()]
-    else:
-        processed = []
-    cfg["whatsapp_recipients"] = processed
+    cfg["whatsapp_recipients"] = _split_whatsapp_recipients(recipients)
+    if fallback_recipients is not None:
+        cfg["whatsapp_fallback_recipients"] = _split_whatsapp_recipients(fallback_recipients)
+    if sender_phone is not None:
+        cfg["whatsapp_sender_phone"] = re.sub(r"\D", "", str(sender_phone or ""))
+    cfg["daily_report_send_time"] = normalize_daily_report_send_time(send_time or "19:50")
     _save_config(cfg)
 
 
-def send_whatsapp_message(message: str, recipients=None) -> tuple[bool, str]:
+def check_whatsapp_connection(config=None) -> tuple[bool, str]:
+    """Read Meta's sender identity without sending a message or changing the account."""
+    config = get_whatsapp_config() if config is None else config
+    phone_id = config.get("phone_number_id")
+    token = config.get("access_token")
+    if not phone_id or not token:
+        return False, "Add the sender's Meta Phone Number ID and access token in WhatsApp Settings."
+    graph_version = str(os.environ.get("MASKPOS_WHATSAPP_GRAPH_VERSION") or "v25.0").strip()
+    try:
+        import requests
+        response = requests.get(
+            f"https://graph.facebook.com/{graph_version}/{phone_id}",
+            params={"fields": "display_phone_number"},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=15,
+        )
+        data = response.json()
+        if not response.ok:
+            error = data.get("error") or {}
+            if response.status_code == 401 or error.get("code") == 190:
+                return False, "Meta rejected the WhatsApp access token. Reconnect the sender in Meta and save a valid token in Settings. No message was sent."
+            return False, "Meta could not verify the sender. Check the Phone Number ID and the token's access to that WhatsApp business number. No message was sent."
+        actual = re.sub(r"\D", "", str(data.get("display_phone_number") or ""))
+        expected = re.sub(r"\D", "", str(config.get("sender_phone") or ""))
+        if not actual:
+            return False, "Meta did not return a sender phone number. No message was sent."
+        if expected and actual != expected:
+            return False, f"The Meta Phone Number ID belongs to +{actual}, not the requested sender +{expected}. Register/select +{expected} in Meta and copy its Phone Number ID into Settings. No message was sent."
+        return True, f"Meta recognizes sender +{actual}. No message was sent; message delivery has not been tested."
+    except Exception:
+        return False, "Could not check the WhatsApp sender with Meta. Check the internet connection and try again. No message was sent."
+
+
+def send_whatsapp_message(
+    message: str,
+    recipients=None,
+    attachments=None,
+    subject: str = "",
+) -> tuple[bool, str]:
+    """Send text and optional report documents through WhatsApp Cloud API."""
     config = get_whatsapp_config()
     if not config["enabled"]:
         return False, "WhatsApp sending is disabled in Settings."
@@ -630,64 +758,158 @@ def send_whatsapp_message(message: str, recipients=None) -> tuple[bool, str]:
     if not phone_id or not token:
         return False, "WhatsApp configuration is incomplete (missing Phone Number ID or Access Token)."
         
-    if recipients is None:
-        recipients_list = config["recipients"]
-    elif isinstance(recipients, str):
-        recipients_list = [r.strip() for r in re.split(r"[,\s;]+", recipients) if r.strip()]
-    else:
-        recipients_list = [str(r).strip() for r in recipients if str(r).strip()]
-        
+    recipients_list = _split_whatsapp_recipients(
+        config["recipients"] if recipients is None else recipients
+    )
     if not recipients_list:
         return False, "No WhatsApp recipients configured."
-        
-    # Clean phone numbers (must be international format without +, e.g. 96170992077)
-    cleaned_recipients = []
-    for num in recipients_list:
-        clean = re.sub(r"\D", "", num)
-        if clean:
-            cleaned_recipients.append(clean)
-            
-    if not cleaned_recipients:
-        return False, "No valid phone numbers found in recipients."
 
-    url = f"https://graph.facebook.com/v17.0/{phone_id}/messages"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json"
-    }
-    
-    success_count = 0
-    errors = []
-    for phone in cleaned_recipients:
-        payload = {
-            "messaging_product": "whatsapp",
-            "to": phone,
-            "type": "text",
-            "text": {
-                "body": message
-            }
-        }
-        try:
-            import requests
-            response = requests.post(url, headers=headers, json=payload, timeout=15)
-            if response.status_code == 200:
-                success_count += 1
-            else:
-                try:
-                    err_json = response.json()
-                    err_msg = err_json.get("error", {}).get("message", response.text)
-                except Exception:
-                    err_msg = response.text
-                errors.append(f"Phone {phone}: Code {response.status_code} - {err_msg}")
-        except Exception as e:
-            errors.append(f"Phone {phone}: {e}")
-            
-    if success_count > 0:
-        if errors:
-            return True, f"Sent to {success_count} numbers. Failed on some: {'; '.join(errors)}"
-        return True, f"Successfully sent WhatsApp message to {success_count} recipient(s)."
+    if isinstance(attachments, (list, tuple, set)):
+        attachment_paths = [Path(str(p)) for p in attachments if str(p or "").strip()]
+    elif attachments:
+        attachment_paths = [Path(str(attachments))]
     else:
-        return False, f"Failed to send to any recipient. Errors: {'; '.join(errors)}"
+        attachment_paths = []
+    if not str(message or "").strip() and not str(subject or "").strip() and not attachment_paths:
+        return False, "There is no WhatsApp message or attachment to send."
+    for path in attachment_paths:
+        if not path.exists() or not path.is_file():
+            return False, f"Report file not found: {path}"
+
+    # The API version can be advanced without shipping a new desktop build.
+    graph_version = str(os.environ.get("MASKPOS_WHATSAPP_GRAPH_VERSION") or "v25.0").strip()
+    messages_url = f"https://graph.facebook.com/{graph_version}/{phone_id}/messages"
+    media_url = f"https://graph.facebook.com/{graph_version}/{phone_id}/media"
+    auth_headers = {"Authorization": f"Bearer {token}"}
+    json_headers = {**auth_headers, "Content-Type": "application/json"}
+
+    try:
+        import mimetypes
+        import requests
+    except Exception as exc:
+        return False, f"WhatsApp libraries are unavailable: {exc}"
+
+    if config.get("sender_phone"):
+        connected, detail = check_whatsapp_connection(config)
+        if not connected:
+            return False, detail
+
+    uploaded_media = []
+    errors = []
+    recipient_failures = set()
+    for path in attachment_paths:
+        try:
+            mime_type = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+            with path.open("rb") as handle:
+                response = requests.post(
+                    media_url,
+                    headers=auth_headers,
+                    data={"messaging_product": "whatsapp", "type": mime_type},
+                    files={"file": (path.name, handle, mime_type)},
+                    timeout=60,
+                )
+            data = response.json() if response.content else {}
+            media_id = str(data.get("id") or "").strip()
+            if not response.ok or not media_id:
+                error = (data.get("error") or {}).get("message") or response.text
+                return False, f"Could not upload {path.name} to WhatsApp: {error}"
+            uploaded_media.append((path, media_id))
+        except Exception as exc:
+            return False, f"Could not upload {path.name} to WhatsApp: {exc}"
+
+    delivered = 0
+    message_text = str(message or "").strip()
+    if subject and not message_text.startswith(str(subject).strip()):
+        message_text = f"{str(subject).strip()}\n\n{message_text}".strip()
+
+    def _post_payload(payload, phone, description):
+        try:
+            response = requests.post(messages_url, headers=json_headers, json=payload, timeout=30)
+            if response.ok:
+                data = response.json()
+                messages = data.get("messages") or []
+                if any(isinstance(item, dict) and str(item.get("id") or "").strip() for item in messages):
+                    return True
+                errors.append(f"{phone} ({description}): Meta did not return a message ID")
+                return False
+            try:
+                error_data = response.json().get("error") or {}
+                error = error_data.get("message") or response.text
+                if error_data.get("code") in {131026, 131030}:
+                    recipient_failures.add(phone)
+            except Exception:
+                error = response.text
+            errors.append(f"{phone} ({description}): {error}")
+        except Exception as exc:
+            errors.append(f"{phone} ({description}): {exc}")
+        return False
+
+    def _send_recipient(phone):
+        phone_ok = True
+        if message_text:
+            phone_ok = _post_payload({
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": phone,
+                "type": "text",
+                "text": {"preview_url": False, "body": message_text[:4096]},
+            }, phone, "summary") and phone_ok
+        for path, media_id in uploaded_media:
+            if phone in recipient_failures:
+                break
+            phone_ok = _post_payload({
+                "messaging_product": "whatsapp",
+                "recipient_type": "individual",
+                "to": phone,
+                "type": "document",
+                "document": {
+                    "id": media_id,
+                    "filename": path.name,
+                    "caption": str(subject or "Mask POS report")[:1024],
+                },
+            }, phone, path.name) and phone_ok
+        return phone_ok
+
+    failed_primary = set()
+    for phone in recipients_list:
+        if _send_recipient(phone):
+            delivered += 1
+        else:
+            failed_primary.add(phone)
+
+    if delivered == len(recipients_list):
+        files_text = f" with {len(uploaded_media)} report file(s)" if uploaded_media else ""
+        return True, f"WhatsApp accepted for {delivered} recipient(s){files_text}. Delivery is not yet confirmed."
+    if failed_primary and failed_primary.issubset(recipient_failures):
+        for fallback in config.get("fallback_recipients", []):
+            if fallback not in recipients_list and _send_recipient(fallback):
+                return True, (
+                    f"WhatsApp accepted for the fallback number after {len(failed_primary)} primary number(s) failed. "
+                    "Delivery is not yet confirmed."
+                )
+    detail = "; ".join(errors[:5]) or "Unknown WhatsApp API error."
+    return False, f"WhatsApp accepted for {delivered} of {len(recipients_list)} recipient(s). {detail}"
+
+
+def send_daily_report_whatsapp(subject: str, body: str, attachment_path, recipients=None) -> tuple[bool, str]:
+    return send_whatsapp_message(
+        body,
+        recipients=recipients,
+        attachments=attachment_path,
+        subject=subject,
+    )
+
+
+def mark_daily_report_whatsapp_sent(day_str: str, source: str = "") -> None:
+    cfg = _load_config()
+    sent_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    cfg["daily_report_whatsapp_last_sent_date"] = str(day_str or "").strip()
+    cfg["daily_report_whatsapp_last_sent_at"] = sent_at
+    cfg["daily_report_whatsapp_last_sent_source"] = str(source or "").strip()
+    if str(source or "").strip() == "schedule":
+        cfg["daily_report_whatsapp_last_auto_sent_date"] = str(day_str or "").strip()
+        cfg["daily_report_whatsapp_last_auto_sent_at"] = sent_at
+    _save_config(cfg)
 
 
 def mark_daily_report_email_sent(day_str: str, source: str = "") -> None:
@@ -784,9 +1006,9 @@ def send_daily_report_email(subject: str, body: str, attachment_path, recipients
 
 def send_shift_open_email(shift_id):
     try:
-        cfg = get_daily_report_email_config()
-        if not cfg.get("enabled", True):
-            return False, "Daily report email is disabled in Settings."
+        cfg = get_whatsapp_config()
+        if not cfg.get("enabled", False):
+            return False, "WhatsApp sending is disabled in Settings."
 
         import pos_logic as L
         summary = L.shift_summary(shift_id)
@@ -817,10 +1039,26 @@ def send_shift_open_email(shift_id):
             f"Opening Status / Notes:\n"
             f"  {notes}\n"
         )
-        ok, msg = send_daily_report_email(subject, body, [])
+        ok, msg = send_whatsapp_message(body, cfg.get("recipients"), subject=subject)
         return ok, msg
     except Exception as e:
-        return False, f"Failed to send register open email: {e}"
+        return False, f"Failed to send register open WhatsApp notification: {e}"
+
+
+def trigger_daily_report_whatsapp_on_host(day: str, source: str = "manual", force: bool = False) -> tuple[bool, str]:
+    if _MODE != "connect":
+        return False, "Not in connect mode"
+    try:
+        res = _remote_post("/analytics/send_daily_report_whatsapp", {
+            "day": day,
+            "source": source,
+            "force": force
+        })
+        if res.get("ok"):
+            return True, str(res.get("message", "Report sent on WhatsApp from host."))
+        return False, str(res.get("error") or res.get("message") or "Failed to trigger WhatsApp from host.")
+    except Exception as e:
+        return False, f"Connection to host failed: {e}"
 
 
 def trigger_daily_report_email_on_host(day: str, source: str = "manual", force: bool = False) -> tuple[bool, str]:
@@ -858,7 +1096,10 @@ def _offers_config_payload() -> dict:
         "seasonal_sales_map": cfg.get("seasonal_sales_map") or {},
         "bundle_offers_enabled": bool(cfg.get("bundle_offers_enabled", True)),
         "bundle_offers_map": cfg.get("bundle_offers_map") or {},
+        "mixed_bundle_offers": cfg.get("mixed_bundle_offers") or {},
+        "catalog_groups": cfg.get("catalog_groups") or {},
         "spin_wheel_prizes": cfg.get("spin_wheel_prizes") or [],
+        "return_exchange_days": normalize_return_window_days(cfg.get("return_exchange_days", 0)),
     }
 
 
@@ -958,6 +1199,91 @@ def set_store_subtitle(text: str) -> None:
     _save_config(cfg)
 
 
+_RECEIPT_SOCIAL_DOMAINS = {"Instagram": "instagram.com", "Facebook": "facebook.com"}
+_DEFAULT_RECEIPT_SOCIAL_LINKS = {"Instagram": "themaskwear", "Facebook": "themaskwear"}
+
+
+def _receipt_social_url(platform, value):
+    link = str(value or "").strip()
+    if not link:
+        return ""
+    domain = _RECEIPT_SOCIAL_DOMAINS[platform]
+    handle = link.removeprefix("@")
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,75}", handle) and not handle.lower().endswith(domain):
+        link = f"https://www.{domain}/{handle}/"
+    elif "://" not in link:
+        link = "https://" + link
+    try:
+        url = urlsplit(link)
+    except ValueError:
+        raise ValueError(f"Enter a valid {platform} profile link or handle.") from None
+    allowed_hosts = {domain, f"www.{domain}", f"m.{domain}"}
+    if (url.scheme not in {"http", "https"} or url.netloc.lower() not in allowed_hosts
+            or not url.path.strip("/") or len(link) > 240
+            or not link.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in link)):
+        raise ValueError(f"Enter a valid {platform} profile link or handle.")
+    return urlunsplit(("https", f"www.{domain}", url.path, url.query, ""))
+
+
+def get_receipt_social_links() -> dict[str, str]:
+    stored = _load_config().get("receipt_social_links", _DEFAULT_RECEIPT_SOCIAL_LINKS)
+    if not isinstance(stored, dict):
+        return {}
+    links = {}
+    for platform in _RECEIPT_SOCIAL_DOMAINS:
+        try:
+            url = _receipt_social_url(platform, stored.get(platform))
+        except ValueError:
+            continue
+        if url:
+            links[platform] = url
+    return links
+
+
+def receipt_social_caption(platform: str, url: str) -> tuple[str, str]:
+    caption = platform
+    parsed = urlsplit(url)
+    profile = parsed.path.strip("/")
+    handle = f"@{profile}" if not parsed.query and re.fullmatch(r"[A-Za-z0-9_.]{1,30}", profile) else ""
+    return caption, handle
+
+
+def set_receipt_social_links(instagram: str, facebook: str) -> dict[str, str]:
+    links = {}
+    for platform, value in (("Instagram", instagram), ("Facebook", facebook)):
+        url = _receipt_social_url(platform, value)
+        if url:
+            links[platform] = url
+    security.update_config(BASE_DIR, {"receipt_social_links": links})
+    return links
+
+
+# ---------------- RETURN / EXCHANGE POLICY ----------------
+
+def get_return_exchange_days() -> int:
+    """Return 0 for no deadline, otherwise the shared calendar-day window."""
+    if _MODE == "connect":
+        try:
+            value = _remote_get("/config/offers").get("return_exchange_days", 0)
+            return normalize_return_window_days(value)
+        except Exception:
+            return 0
+    cfg = _load_config()
+    return normalize_return_window_days(cfg.get("return_exchange_days", 0))
+
+
+def set_return_exchange_days(days) -> None:
+    """Save the shared return/exchange window; zero keeps the legacy unlimited behavior."""
+    normalized = normalize_return_window_days(days, strict=True)
+    if _MODE == "connect":
+        _remote_post("/config/offers", {"return_exchange_days": normalized})
+        return
+    cfg = _load_config()
+    cfg["return_exchange_days"] = normalized
+    _save_config(cfg)
+    _cloud_enqueue_config(_offers_config_payload())
+
+
 # ---------------- CURRENCY / CASH DRAWER ----------------
 
 def get_lbp_per_usd() -> float:
@@ -1023,6 +1349,10 @@ def get_seasonal_sales_map() -> dict:
     else:
         cfg = _load_config()
         raw = cfg.get("seasonal_sales_map") or {}
+    return _normalize_seasonal_sales(raw)
+
+
+def _normalize_seasonal_sales(raw) -> dict:
     if not isinstance(raw, dict):
         raw = {}
     out = {}
@@ -1125,7 +1455,7 @@ def set_seasonal_sale_price_item(barcode: str, sale_price: float) -> None:
     _cloud_enqueue_config(_offers_config_payload())
 
 
-def update_seasonal_sale_items(offers: dict | None = None, remove_barcodes=None) -> dict:
+def update_seasonal_sale_items(offers: dict | None = None, remove_barcodes=None, *, enable=False) -> dict:
     """Atomically add/update/remove several seasonal sale items.
 
     ``offers`` is keyed by barcode and accepts normalized percentage or fixed
@@ -1166,13 +1496,25 @@ def update_seasonal_sale_items(offers: dict | None = None, remove_barcodes=None)
             removals.add(bc)
 
     if _MODE == "connect":
-        sale_map = get_seasonal_sales_map()
+        config = _remote_get("/config/offers")
+        existing = config.get("seasonal_sales_map")
+        if not isinstance(existing, dict):
+            raise RuntimeError("Could not load the current seasonal offers from the Host.")
+        sale_map = dict(existing)
         for bc in removals:
             sale_map.pop(bc, None)
         sale_map.update(normalized)
-        response = _remote_post("/config/offers", {"seasonal_sales_map": sale_map})
-        saved = ((response or {}).get("config") or {}).get("seasonal_sales_map")
-        return saved if isinstance(saved, dict) else sale_map
+        payload = {"seasonal_sales_map": sale_map}
+        if enable:
+            payload["seasonal_sale_enabled"] = True
+        response = _remote_post("/config/offers", payload)
+        config = (response or {}).get("config") or {}
+        if enable and not config.get("seasonal_sale_enabled"):
+            raise RuntimeError("The Host did not confirm that the sale is on.")
+        saved = config.get("seasonal_sales_map")
+        if not isinstance(saved, dict):
+            raise RuntimeError("The Host did not confirm the seasonal offers.")
+        return _normalize_seasonal_sales(saved)
 
     cfg = _load_config()
     sale_map = cfg.get("seasonal_sales_map") or {}
@@ -1183,6 +1525,8 @@ def update_seasonal_sale_items(offers: dict | None = None, remove_barcodes=None)
         sale_map.pop(bc, None)
     sale_map.update(normalized)
     cfg["seasonal_sales_map"] = sale_map
+    if enable:
+        cfg["seasonal_sale_enabled"] = True
     _save_config(cfg)
     _cloud_enqueue_config(_offers_config_payload())
     return get_seasonal_sales_map()
@@ -1238,6 +1582,48 @@ def get_bundle_offers_map() -> dict:
     else:
         cfg = _load_config()
         raw = cfg.get("bundle_offers_map") or {}
+    return _normalize_bundle_offers(raw)
+
+
+def _register_offer_config():
+    if _use_local_db():
+        config = _load_config()
+    else:
+        config = _remote_get("/config/offers")
+        if "seasonal_sales_map" not in config or "bundle_offers_map" not in config:
+            raise RuntimeError("Could not load prices and offers from the Host.")
+    return config
+
+
+def get_cashier_offers() -> tuple[dict, dict]:
+    seasonal, bundles, _mixed, _groups = get_register_prices()
+    return seasonal, bundles
+
+
+def get_register_prices():
+    config = _register_offer_config()
+    seasonal = _normalize_seasonal_sales(config.get("seasonal_sales_map")) if config.get("seasonal_sale_enabled") else {}
+    bundles = _normalize_bundle_offers(config.get("bundle_offers_map")) if config.get("bundle_offers_enabled", True) else {}
+    mixed = pos_offers.get_definitions(config, "mixed_bundle_offers")
+    return seasonal, bundles, mixed, pos_offers.get_definitions(config, "catalog_groups")
+
+
+def get_saved_offer_definitions(field):
+    return pos_offers.get_definitions(_register_offer_config(), field)
+
+
+def save_offer_definition(field, key, record):
+    if _use_local_db():
+        records = pos_offers.save_definition(BASE_DIR, field, key, record)
+        _cloud_enqueue_config(_offers_config_payload())
+        return records
+    response = _remote_post("/config/offer-definition", {"field": field, "key": key, "record": record})
+    if "items" not in response:
+        raise RuntimeError("The Host did not confirm the saved changes.")
+    return response["items"]
+
+
+def _normalize_bundle_offers(raw) -> dict:
     if not isinstance(raw, dict):
         raw = {}
 
@@ -1385,6 +1771,19 @@ def set_spin_wheel_prizes(prizes) -> None:
 
 # ---------------- HTTP ----------------
 
+def _auth_headers(url: str) -> dict:
+    from urllib.parse import urlsplit
+    target = urlsplit(url)
+    configured = urlsplit(BASE_URL or get_backend_config().get("server_url", ""))
+    if target.hostname not in {"127.0.0.1", "localhost", "::1"} and (target.scheme, target.netloc) != (configured.scheme, configured.netloc):
+        return {}
+    token = (str(_load_config().get("host_access_key") or "") if _MODE == "connect"
+             else security.device_token(BASE_DIR, create=True))
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    if _MANAGER_SESSION:
+        headers["X-MaskPOS-Manager"] = _MANAGER_SESSION
+    return headers
+
 def _http():
     """
     Tiny HTTP helper. Prefers requests; falls back to urllib.
@@ -1396,14 +1795,14 @@ def _http():
         class R:
             @staticmethod
             def get(url, params=None, timeout=10):
-                r = requests.get(url, params=params, timeout=timeout)
+                r = requests.get(url, params=params, timeout=timeout, headers=_auth_headers(url), allow_redirects=False)
                 if r.status_code >= 400:
                     raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
                 return r.json()
 
             @staticmethod
             def post(url, json=None, timeout=20):
-                r = requests.post(url, json=json, timeout=timeout)
+                r = requests.post(url, json=json, timeout=timeout, headers=_auth_headers(url), allow_redirects=False)
                 if r.status_code >= 400:
                     raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
                 return r.json()
@@ -1418,7 +1817,8 @@ def _http():
             def get(url, params=None, timeout=10):
                 if params:
                     url = url + "?" + urllib.parse.urlencode(params)
-                with urllib.request.urlopen(url, timeout=timeout) as resp:
+                req = urllib.request.Request(url, headers=_auth_headers(url))
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     body = resp.read().decode("utf-8")
                     return _json.loads(body or "{}")
 
@@ -1426,7 +1826,7 @@ def _http():
             def post(url, json=None, timeout=20):
                 data = _json.dumps(json or {}).encode("utf-8")
                 req = urllib.request.Request(
-                    url, data=data, headers={"Content-Type": "application/json"}
+                    url, data=data, headers={"Content-Type": "application/json", **_auth_headers(url)}
                 )
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     body = resp.read().decode("utf-8")
@@ -1465,7 +1865,7 @@ def _server_alive_local(port: int) -> bool:
         http = _http()
         base = f"http://127.0.0.1:{int(port)}"
         j = http.get(base + "/health", timeout=0.8)
-        if not bool(j.get("ok")):
+        if not bool(j.get("ok")) or not j.get("auth_required"):
             return False
         # Verify the server instance belongs to THIS installation (same BASE_DIR)
         info = http.get(base + "/debug/base_dir", timeout=0.8)
@@ -1552,7 +1952,8 @@ def _start_server(port: int) -> None:
                         server_mod = importlib.import_module("server_new")
 
                     _host_log(f"Starting embedded host server on port {int(chosen_port)} using {BASE_DIR / 'pos.db'}")
-                    uvicorn.run(
+                    global _SERVER_INSTANCE
+                    config = uvicorn.Config(
                         server_mod.app,
                         host="0.0.0.0",
                         port=int(chosen_port),
@@ -1563,6 +1964,8 @@ def _start_server(port: int) -> None:
                         access_log=False,
                         log_config=None,
                     )
+                    _SERVER_INSTANCE = uvicorn.Server(config)
+                    _SERVER_INSTANCE.run()
                 except Exception as e:
                     _host_log(f"Embedded host server failed: {type(e).__name__}: {e}")
                     return
@@ -1629,6 +2032,23 @@ def _start_server(port: int) -> None:
 
 # ---------------- OPTIONAL STARTUP POPUP ----------------
 
+def _ensure_manager_setup(interactive: bool) -> None:
+    """Preserve the user's existing password without a forced setup prompt."""
+    if not all(security.manager_material(BASE_DIR)):
+        security.save_manager_password(BASE_DIR, DEFAULT_MANAGER_PASSWORD)
+
+
+
+def get_host_access_key() -> str:
+    if _MODE == "connect":
+        return str(_load_config().get("host_access_key") or "")
+    return security.device_token(BASE_DIR, create=True)
+
+
+def set_host_access_key(value: str) -> None:
+    security.update_config(BASE_DIR, {"host_access_key": str(value or "").strip()})
+
+
 def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
     """
     Returns (mode, host_url, port).
@@ -1663,6 +2083,7 @@ def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
     mode_var = tk.StringVar(value=default_mode)
     url_var = tk.StringVar(value=default_url)
     port_var = tk.StringVar(value=str(default_port))
+    access_var = tk.StringVar(value=str(cfg.get("host_access_key") or ""))
 
     state = {"done": False, "mode": "standalone", "url": "", "port": default_port}
 
@@ -1691,7 +2112,7 @@ def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
     ).pack(anchor="w", pady=2)
     ttk.Radiobutton(
         rb_frame,
-        text="Join (use the Host main database on Wi-Fi/LAN)",
+        text="Connect / Join (use the Host main database on Wi-Fi/LAN)",
         value="connect",
         variable=mode_var,
     ).pack(anchor="w", pady=2)
@@ -1719,6 +2140,8 @@ def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
         anchor="w"
     )
     ttk.Entry(conn_box, textvariable=url_var).pack(fill="x", pady=(6, 0))
+    ttk.Label(conn_box, text="Host access key (copy from the Host PC's Settings)").pack(anchor="w", pady=(6, 0))
+    ttk.Entry(conn_box, textvariable=access_var, show="*").pack(fill="x", pady=(4, 0))
 
     btn_bar = ttk.Frame(outer)
     btn_bar.pack(fill="x", pady=(14, 0))
@@ -1727,6 +2150,12 @@ def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
         mode = (mode_var.get() or "standalone").strip()
 
         if mode == "host":
+            if not all(security.manager_material(BASE_DIR)):
+                root.withdraw()
+                try:
+                    _ensure_manager_setup(True)
+                finally:
+                    root.deiconify()
             pwd = simpledialog.askstring(
                 "Protected mode",
                 "Enter password to use Host mode:",
@@ -1754,6 +2183,10 @@ def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
             if not (url.startswith("http://") or url.startswith("https://")):
                 messagebox.showerror("Host URL", "Host URL must start with http:// or https://")
                 return
+            if not access_var.get().strip():
+                messagebox.showerror("Host Access", "Enter the Host access key from the Host PC's Settings.")
+                return
+            set_host_access_key(access_var.get())
             state.update({"done": True, "mode": "connect", "url": url, "port": default_port})
             root.destroy()
             return
@@ -1794,25 +2227,22 @@ def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
 
 # ---------------- INIT (THIS IS WHAT YOU USE) ----------------
 
-def backend_init(app_title: str = "Mask POS", interactive: bool = False) -> None:
-    """
-    Call once at startup.
-
-    interactive=False:
-      - reads pos_config.json and starts host/connect automatically
-      - if no config exists, falls back to standalone
-
-    interactive=True:
-      - shows the chooser window, then saves config
-    """
-    global _MODE, BASE_URL
+def backend_init(app_title: str = "Mask POS", interactive: bool = False, *,
+                 reuse_saved_connection: bool = False) -> None:
+    """Start the backend. Interactive startup can reuse a configured local mode."""
+    global _MODE, BASE_URL, _MANAGER_SESSION
 
     cfg = _load_config()
+    saved_mode = str(cfg.get("mode") or "").strip()
+    skip_chooser = reuse_saved_connection and (
+        saved_mode == "standalone" or (saved_mode == "cloud" and supabase_emergency_enabled())
+    )
 
-    if interactive:
+    if interactive and not skip_chooser:
         mode, url, port = _tk_choose_mode(app_title)
         if mode == "__cancel__":
             raise SystemExit(0)
+        cfg = _load_config()
         cfg["mode"] = mode
         cfg["server_url"] = url
         cfg["host_port"] = port
@@ -1828,6 +2258,11 @@ def backend_init(app_title: str = "Mask POS", interactive: bool = False) -> None
             mode = "host"
 
     _MODE = mode
+    _MANAGER_SESSION = ""
+    if mode != "connect":
+        _ensure_manager_setup(interactive)
+        if mode == "host":
+            security.device_token(BASE_DIR, create=True)
 
     if mode == "standalone":
         BASE_URL = ""
@@ -1838,6 +2273,7 @@ def backend_init(app_title: str = "Mask POS", interactive: bool = False) -> None
     if mode == "cloud":
         BASE_URL = ""
         _set_connected(True)
+        _local()  # Prepare the cache schema before its background download starts.
         _start_cloud_sync_if_local()
         _start_periodic_backup_if_local()
         return
@@ -1861,6 +2297,9 @@ def backend_init(app_title: str = "Mask POS", interactive: bool = False) -> None
     try:
         http = _http()
         j = http.get(BASE_URL + "/health", timeout=2)
+        if not j.get("auth_required"):
+            raise RuntimeError("The Host must be upgraded before this terminal can connect securely.")
+        http.get(BASE_URL + "/debug/base_dir", timeout=2)
         ok = bool(j.get("ok"))
     except Exception:
         ok = False
@@ -1910,7 +2349,7 @@ def _start_cloud_backfill_once() -> None:
     global _CLOUD_BACKFILL_STARTED
     if _CLOUD_BACKFILL_STARTED:
         return
-    if supabase_sync is None or _MODE not in ("host", "cloud"):
+    if supabase_sync is None or _MODE != "host":
         return
     try:
         if not supabase_sync.cloud_configured():
@@ -1932,6 +2371,8 @@ def _start_cloud_backfill_once() -> None:
 
 
 def _start_cloud_sync_if_local() -> None:
+    if os.environ.get("MASKPOS_UPDATE_NONCE"):
+        return  # Wait for the installer to accept this version before syncing.
     if supabase_sync is None or _MODE not in ("host", "cloud"):
         return
     try:
@@ -2021,7 +2462,7 @@ def _remote_post(path: str, payload: dict) -> dict:
     try:
         return http.post(BASE_URL + path, json=payload, timeout=8)
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        raise RuntimeError(f"The Host did not confirm the operation: {e}") from e
 
 
 # ---------------- Barcode preservation helpers ----------------
@@ -2398,10 +2839,72 @@ def list_products(query=""):
     return _remote_get("/products/list", {"query": query}).get("items", [])
 
 
+def get_or_create_quick_product(name, price, barcode=None):
+    if _use_local_db():
+        product, created = _local().add_product(
+            name, category="Quick", sell_price=price, barcode=barcode, reuse_quick=True,
+        )
+        if created:
+            _cloud_enqueue("create", "product", product["barcode"], product)
+        return product
+    payload = {"name": name, "sell_price": price, "barcode": barcode}
+    product = _remote_post("/products/quick/resolve", payload).get("item")
+    if not product or not product.get("id"):
+        raise RuntimeError("The Host did not return the quick item.")
+    return product
+
+
 def find_product_by_barcode(barcode):
     if _use_local_db():
         return _local().find_product_by_barcode(barcode)
     return _remote_get(f"/products/by_barcode/{barcode}").get("item")
+
+
+def find_product_by_barcode_any(barcode):
+    if _use_local_db():
+        return _local().find_product_by_barcode_any(barcode)
+    return _remote_get(f"/products/by_barcode_any/{barcode}").get("item")
+
+
+def list_quick_products(query="", include_deleted=True):
+    if _use_local_db():
+        return _local().list_quick_products(query, include_deleted)
+    return _remote_get(
+        "/products/quick",
+        {"query": query, "include_deleted": 1 if include_deleted else 0},
+    ).get("items", [])
+
+
+def update_product_barcode(product_id, barcode):
+    if _use_local_db():
+        before = _product_snapshot_local(product_id)
+        ok = _local().update_product_barcode(product_id, barcode)
+        if ok:
+            snapshot = _product_snapshot_local(product_id)
+            old_barcode = str((before or {}).get("barcode") or "")
+            new_barcode = str((snapshot or {}).get("barcode") or "")
+            if old_barcode and new_barcode and old_barcode != new_barcode:
+                retired = dict(before or {})
+                retired["is_deleted"] = 1
+                _cloud_enqueue("delete", "product", old_barcode, retired)
+            _cloud_enqueue("update", "product", (snapshot or {}).get("barcode") or product_id, snapshot or {})
+        return ok
+    return bool(_remote_post("/products/update_barcode", {
+        "product_id": int(product_id),
+        "barcode": str(barcode or ""),
+    }).get("ok", True))
+
+
+def restore_product(product_id):
+    if _use_local_db():
+        ok = _local().restore_product(product_id)
+        if ok:
+            snapshot = _product_snapshot_local(product_id)
+            _cloud_enqueue("update", "product", (snapshot or {}).get("barcode") or product_id, snapshot or {})
+        return ok
+    return bool(_remote_post("/products/restore", {
+        "product_id": int(product_id),
+    }).get("ok", True))
 
 
 def update_product(product_id, name, sell_price, stock_qty, low_stock_level, location="", category="", brand=""):
@@ -2426,6 +2929,47 @@ def update_product(product_id, name, sell_price, stock_qty, low_stock_level, loc
         "stock_qty": stock_qty, "low_stock_level": low_stock_level, "location": location,
         "category": category, "brand": brand
     }).get("ok", True))
+
+
+def receive_stock(product_id, quantity, new_cost=None, new_price=None, note="Stock received", employee_name=""):
+    payload = dict(product_id=int(product_id), quantity=quantity, new_cost=new_cost,
+                   new_price=new_price, note=note, employee_name=employee_name)
+    if _use_local_db():
+        product = _local().receive_stock(**payload)
+        _cloud_enqueue("update", "product", product["barcode"], product)
+        return product
+    return _remote_post("/inventory/receive", payload)["product"]
+
+
+def get_business_context(question):
+    if not _use_local_db():
+        return _remote_get("/assistant/context", {"question": str(question)})["context"]
+    from ai_assistant import build_business_context
+    return build_business_context(BASE_DIR / "pos.db", question)
+
+
+def terminal_identity():
+    import supabase_sync
+    return hashlib.sha256(f"{supabase_sync._device_id(BASE_DIR)}|{socket.gethostname()}".encode()).hexdigest()
+
+
+def create_assistant_report(args, reports_folder=None, db_path=None):
+    from ai_assistant import build_assistant_report
+    folder = Path(reports_folder or BASE_DIR / "reports")
+    if _use_local_db():
+        return build_assistant_report(args, db_path or BASE_DIR / "pos.db", folder)
+    import base64
+    result = _remote_post("/assistant/report", {"args": dict(args)})
+    filename = Path(str(result.pop("filename")).replace("\\", "/")).name
+    if Path(filename).suffix.lower() not in {".pdf", ".xlsx"}:
+        raise ValueError("The Host returned an invalid report filename")
+    content = base64.b64decode(result.pop("content"), validate=True)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / filename
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_bytes(content)
+    os.replace(temporary, path)
+    return result | {"path": str(path)}
 
 
 def update_product_details(product_id, cost_price=0.0, supplier=""):
@@ -2484,9 +3028,87 @@ def delete_product(product_id):
     return bool(_remote_post("/products/delete", {"product_id": product_id}).get("ok", True))
 
 
-def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes=""):
+def get_loyalty_program():
     if _use_local_db():
-        sale_id = _local().create_sale(cart_lines, payment_method, customer_name, order_discount_total, notes)
+        return _local().get_loyalty_program()
+    return _remote_get("/loyalty/program")
+
+
+def set_loyalty_program(enrollment_enabled, spend_threshold, discount_pct, benefit_uses=0, benefit_days=0,
+                        program_type="DISCOUNT", points_per_dollar=1.0, points_threshold=100,
+                        points_reward_value=5.0, points_min_purchase=20.0,
+                        points_max_redemption=10.0, points_expiry_days=365,
+                        points_spend_per_point=1.0, points_reward_uses=1):
+    payload = {
+        "enrollment_enabled": bool(enrollment_enabled),
+        "spend_threshold": float(spend_threshold),
+        "discount_pct": float(discount_pct),
+        "benefit_uses": int(benefit_uses or 0),
+        "benefit_days": int(benefit_days or 0),
+        "program_type": str(program_type or "DISCOUNT"),
+        "points_per_dollar": float(points_per_dollar or 0),
+        "points_threshold": int(points_threshold or 0),
+        "points_reward_value": float(points_reward_value or 0),
+        "points_min_purchase": float(points_min_purchase or 0),
+        "points_max_redemption": float(points_max_redemption or 0),
+        "points_expiry_days": int(points_expiry_days or 0),
+        "points_spend_per_point": float(points_spend_per_point or 0),
+        "points_reward_uses": int(points_reward_uses or 0),
+    }
+    if _use_local_db():
+        program = _local().set_loyalty_program(**payload)
+        _cloud_enqueue("update", "loyalty_program", "1", program)
+        return program
+    return _remote_post("/loyalty/program", payload)
+
+
+def get_customer_by_phone(phone):
+    if _use_local_db():
+        return _local().get_customer_by_phone(phone)
+    return _remote_get("/customers/by-phone", {"phone": str(phone or "")}).get("customer")
+
+
+def upsert_customer(phone, name=""):
+    if _use_local_db():
+        customer = _local().upsert_customer(phone, name)
+        if supabase_sync is not None and supabase_sync.cloud_configured():
+            supabase_sync.enqueue_customer_snapshot(pos_storage.current_connection(), BASE_DIR, customer["id"])
+        return customer
+    return _remote_post("/customers/upsert", {"phone": str(phone or ""), "name": str(name or "")}).get("customer")
+
+
+def get_customer_loyalty_status(customer_id):
+    if _use_local_db():
+        return _local().get_customer_loyalty_status(customer_id)
+    return _remote_get(f"/customers/{int(customer_id)}/loyalty")
+
+
+def list_customers(query="", active_only=False, limit=500):
+    if _use_local_db():
+        return _local().list_customers(query, active_only, limit)
+    return _remote_get("/customers", {
+        "query": str(query or ""), "active_only": int(bool(active_only)), "limit": int(limit or 500)
+    }).get("items", [])
+
+
+def get_customer_analytics(customer_id, sale_limit=500):
+    if _use_local_db():
+        return _local().get_customer_analytics(customer_id, sale_limit)
+    return _remote_get(f"/customers/{int(customer_id)}/analytics", {"sale_limit": int(sale_limit or 500)})
+
+
+def create_sale(cart_lines, payment_method="CASH", customer_name="", order_discount_total=0.0, notes="",
+                customer_id=None, customer_phone="", loyalty_benefit_id=None,
+                loyalty_discount_pct=0.0, loyalty_discount_amount=0.0,
+                loyalty_points_redeemed=0, loyalty_points_discount_amount=0.0, *, request_id=None, partial_payment=None):
+    if _use_local_db():
+        sale_id = _local().create_sale(
+            cart_lines, payment_method, customer_name, order_discount_total, notes,
+            customer_id, customer_phone, loyalty_benefit_id,
+            loyalty_discount_pct, loyalty_discount_amount,
+            loyalty_points_redeemed, loyalty_points_discount_amount,
+            request_id=request_id, partial_payment=partial_payment,
+        )
         payload = {
             "sale_id": int(sale_id or 0),
             "cart_lines": _cart_lines_with_product_barcodes_local(cart_lines),
@@ -2494,6 +3116,13 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             "customer_name": customer_name,
             "order_discount_total": order_discount_total,
             "notes": notes,
+            "customer_id": customer_id,
+            "customer_phone": customer_phone,
+            "loyalty_benefit_id": loyalty_benefit_id,
+            "loyalty_discount_pct": loyalty_discount_pct,
+            "loyalty_discount_amount": loyalty_discount_amount,
+            "loyalty_points_redeemed": loyalty_points_redeemed,
+            "loyalty_points_discount_amount": loyalty_points_discount_amount,
         }
         try:
             sale, items = _local().get_sale_receipt_data(sale_id)
@@ -2503,14 +3132,76 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
             pass
         _cloud_enqueue("create", "sale", sale_id, payload)
         return sale_id
+    if partial_payment is not None:
+        check_register_checkout(request_id, extended=True)
     j = _remote_post("/sales/create", {
         "cart_lines": cart_lines,
         "payment_method": payment_method,
         "customer_name": customer_name,
         "order_discount_total": order_discount_total,
-        "notes": notes
+        "notes": notes,
+        "customer_id": customer_id,
+        "customer_phone": customer_phone,
+        "loyalty_benefit_id": loyalty_benefit_id,
+        "loyalty_discount_pct": loyalty_discount_pct,
+        "loyalty_discount_amount": loyalty_discount_amount,
+        "loyalty_points_redeemed": loyalty_points_redeemed,
+        "loyalty_points_discount_amount": loyalty_points_discount_amount,
+        "request_id": request_id,
+        "partial_payment": partial_payment,
     })
-    return int(j.get("sale_id") or 0)
+    sale_id = int(j.get("sale_id") or 0)
+    if sale_id <= 0:
+        raise RuntimeError("The Host did not confirm that the sale was saved. Keep this cart and retry.")
+    return sale_id
+
+
+def checkout_result(request_id):
+    if _use_local_db():
+        return _local().checkout_result(request_id)
+    from urllib.parse import quote
+    response = _http().get(BASE_URL + "/checkout/" + quote(str(request_id), safe=""), timeout=5)
+    return response.get("checkout")
+
+
+def check_register_checkout(request_id, *, extended=False):
+    if not _use_local_db():
+        result = _remote_get(f"/checkout/{request_id}")
+        if "checkout" not in result:
+            raise RuntimeError("Could not verify checkout support on the Host. Check the connection and version.")
+        if extended and not result.get("partial_payments"):
+            raise RuntimeError("This sale needs the updated Mask POS on the Host.")
+
+
+def list_partial_payments(query="", include_settled=False):
+    if _use_local_db():
+        return _local().list_partial_payments(query, include_settled)
+    response = _remote_get("/partial-payments", {"query": query, "include_settled": int(include_settled)})
+    if "items" not in response:
+        raise RuntimeError("Could not load balances from the Host.")
+    return response["items"]
+
+
+def collect_partial_payment(sale_uid, amount, method, request_id):
+    if _use_local_db():
+        account, payment = _local().collect_partial_payment(sale_uid, amount, method, request_id)
+        if payment:
+            _cloud_enqueue("create", "cash_movement", payment["id"], payment)
+        return account
+    return _remote_post("/partial-payments/collect", {
+        "sale_uid": sale_uid, "amount": amount, "method": method, "request_id": request_id,
+    })["account"]
+
+
+def reverse_partial_payment(sale_uid, payment_request_id):
+    if _use_local_db():
+        account, reversal = _local().reverse_partial_payment(sale_uid, payment_request_id)
+        if reversal:
+            _cloud_enqueue("create", "cash_movement", reversal["id"], reversal)
+        return account
+    return _remote_post("/partial-payments/reverse", {
+        "sale_uid": sale_uid, "payment_request_id": payment_request_id,
+    })["account"]
 
 
 def get_sale_receipt_data(sale_id):
@@ -2652,7 +3343,7 @@ def get_sale_by_receipt_scan(scan_value: str):
     return j.get("sale"), j.get("items", [])
 
 
-def create_return(original_sale_id: int, returned_lines, notes: str = ""):
+def create_return(original_sale_id: int, returned_lines, notes: str = "", *, credit_only=False):
     """Create a return and return (return_id, total_return_amount).
 
     The database validates the selected receipt rows and is authoritative for the
@@ -2662,23 +3353,27 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
     if _use_local_db():
         rid, backend_total = _local().create_return(original_sale_id, returned_lines, notes)
         validated_lines = returned_lines
+        saved_return = {}
         try:
-            _return, validated_lines = _local().get_return_detail(rid)
+            saved_return, validated_lines = _local().get_return_detail(rid)
         except Exception:
             pass
+        credit_amount = float(saved_return.get("credit_refund", backend_total) or 0.0)
         _cloud_enqueue("create", "return", rid, {
             "return_id": int(rid or 0),
             "original_sale_id": int(original_sale_id or 0),
+            "original_sale": dict(_local().get_sale_receipt_data(original_sale_id)[0]),
             "returned_lines": validated_lines,
-            "notes": notes,
+            "notes": saved_return.get("notes", notes),
             "expected_total": float(backend_total or 0.0),
+            "credit_refund": credit_amount,
         })
         try:
             backend_total = float(backend_total or 0.0)
         except Exception:
             backend_total = 0.0
 
-        return int(rid), float(backend_total)
+        return int(rid), credit_amount if credit_only else float(backend_total)
 
     j = _remote_post("/returns/create", {
         "original_sale_id": original_sale_id,
@@ -2692,7 +3387,7 @@ def create_return(original_sale_id: int, returned_lines, notes: str = ""):
     except Exception:
         backend_total = 0.0
 
-    return rid, float(backend_total)
+    return rid, float(j.get("credit_refund", backend_total) if credit_only else backend_total)
 
 
 def list_returns_for_sale(original_sale_id: int, include_voided: bool = False):
@@ -2960,7 +3655,7 @@ def employee_pin_required(name: str) -> bool:
         j = _remote_get("/employees/has_pin", {"name": name})
         if isinstance(j, dict) and "has_pin" in j and "error" not in j:
             return bool(j.get("has_pin", False))
-        return False
+        return True  # An unavailable Host must not bypass PIN verification.
 
     # HOST mode: try remote first, but fall back if the endpoint is missing/unavailable
     if _MODE == "host":
@@ -3015,12 +3710,18 @@ def verify_employee_pin(name: str, pin: str) -> bool:
 
     # CONNECT mode: must verify on host
     if _MODE == "connect":
-        j = _remote_post("/employees/verify_pin", {"name": name, "pin": pin})
-        return bool(isinstance(j, dict) and j.get("ok", False))
+        try:
+            j = _remote_post("/employees/verify_pin", {"name": name, "pin": pin})
+            return bool(isinstance(j, dict) and j.get("ok", False))
+        except RuntimeError:
+            return False
 
     # HOST mode: remote first, fall back only when the endpoint is missing/unavailable
     if _MODE == "host":
-        j = _remote_post("/employees/verify_pin", {"name": name, "pin": pin})
+        try:
+            j = _remote_post("/employees/verify_pin", {"name": name, "pin": pin})
+        except RuntimeError:
+            j = {}
         if isinstance(j, dict) and "error" not in j and "ok" in j:
             return bool(j.get("ok", False))
         # else: fall back to local sqlite below
@@ -3043,14 +3744,7 @@ def verify_employee_pin(name: str, pin: str) -> bool:
 
         cur.execute("SELECT pin FROM employees WHERE name = ? LIMIT 1", (name,))
         row = cur.fetchone()
-        stored = (row[0] if row else "") or ""
-        stored = str(stored).strip()
-
-        # No PIN set => allow
-        if not stored:
-            return True
-
-        return pin == stored
+        return security.verify_employee(conn, name, pin)
     except Exception:
         return False
     finally:
@@ -3536,25 +4230,27 @@ def backup_pos_db(keep_last: int = 30, upload_offsite: bool = True) -> bool:
                 pass
 
 
+def resume_background_services() -> None:
+    _start_cloud_sync_if_local()
+    _start_periodic_backup_if_local()
+
+
 def _start_periodic_backup_if_local(interval_seconds: int = 6 * 60 * 60) -> None:
-    """Refresh today's local snapshot on startup and periodically while open."""
+    """Run the startup snapshot and later backups on a background thread."""
     global _BACKUP_THREAD
-    if backend_mode() == "connect":
+    if os.environ.get("MASKPOS_UPDATE_NONCE") or backend_mode() == "connect":
         return
-    try:
-        backup_pos_db()
-    except Exception:
-        pass
     if _BACKUP_THREAD is not None and _BACKUP_THREAD.is_alive():
         return
+
+    interval = max(60, int(interval_seconds or 0))
     _BACKUP_STOP_EVENT.clear()
 
     def worker() -> None:
-        while not _BACKUP_STOP_EVENT.wait(max(60, int(interval_seconds or 0))):
-            try:
-                backup_pos_db()
-            except Exception:
-                pass
+        while not _BACKUP_STOP_EVENT.is_set():
+            backup_pos_db()
+            if _BACKUP_STOP_EVENT.wait(interval):
+                break
 
     _BACKUP_THREAD = threading.Thread(target=worker, daemon=True, name="maskpos-backup")
     _BACKUP_THREAD.start()
@@ -3822,6 +4518,10 @@ def test_print_configured() -> bool:
     name = cfg.get("printer_name") or ""
     if not name:
         return False
+    if get_receipt_social_links():
+        return print_configured_receipt("MASK POS TEST PRINT", {
+            "id": 0, "total_amount": 0.0, "payment_method": "CASH",
+        }, [])
     mode = (cfg.get("print_mode") or "raw").lower()
     if mode == "raw":
         text = "MASK POS TEST PRINT\r\n------------------------------\r\nOK\r\n\r\n\r\n"
@@ -4150,6 +4850,24 @@ def stop_backend() -> None:
         _STOP_HEARTBEAT = True
         _DISCOVERY_STOP = True
     _BACKUP_STOP_EVENT.set()
+    if supabase_sync is not None:
+        supabase_sync._STOP = True
+        supabase_sync._WAKE_SYNC.set()
+        worker = supabase_sync._SYNC_THREAD
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=5)
+    if _BACKUP_THREAD is not None and _BACKUP_THREAD is not threading.current_thread():
+        _BACKUP_THREAD.join(timeout=5)
+    if _SERVER_INSTANCE is not None:
+        _SERVER_INSTANCE.should_exit = True
+    if _SERVER_THREAD is not None and _SERVER_THREAD is not threading.current_thread():
+        _SERVER_THREAD.join(timeout=5)
+    if _SERVER_PROC is not None and hasattr(_SERVER_PROC, "terminate"):
+        try:
+            _SERVER_PROC.terminate()
+            _SERVER_PROC.wait(timeout=5)
+        except Exception:
+            _SERVER_PROC.kill()
 
 
 # ---------------- DATA HEALTH & REPAIR WRAPPERS ----------------
@@ -4221,3 +4939,33 @@ def recreate_and_repair_product(name, barcode, sell_price, cost_price, supplier,
         "location": location,
         "sale_item_ids": [int(x) for x in sale_item_ids]
     }).get("ok", True))
+
+
+# Keep local database writes and their cloud events in one transaction.
+def _atomic_backend_mutation(function):
+    from functools import wraps
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        if os.environ.get("MASKPOS_UPDATE_NONCE"):
+            raise RuntimeError("The update startup check is still running. The register will reopen when it finishes.")
+        if not _use_local_db():
+            return function(*args, **kwargs)
+        _local()  # Initialize schema before opening the business transaction.
+        if supabase_sync is not None and supabase_sync.cloud_configured():
+            supabase_sync.init_sync(BASE_DIR / "pos.db")
+        with pos_storage.operation(function.__name__):
+            return function(*args, **kwargs)
+    return wrapped
+
+
+for _mutation_name in (
+    "add_product", "get_or_create_quick_product", "update_product", "update_product_details", "adjust_stock", "receive_stock",
+    "delete_product", "update_product_barcode", "restore_product", "bulk_update_products",
+    "create_sale", "delete_sale", "void_sale", "update_sale_payment_method", "update_sale_payment_split",
+    "create_return", "void_return", "reset_returns_for_sale", "create_bon", "void_bon",
+    "ensure_employee", "deactivate_employee", "open_shift", "close_shift", "close_shift_with_cash_takeout",
+    "record_cash_movement", "reverse_cash_movement", "upsert_customer", "set_loyalty_program", "collect_partial_payment", "reverse_partial_payment",
+    "repair_broken_product_links", "recreate_and_repair_product",
+):
+    if _mutation_name in globals():
+        globals()[_mutation_name] = _atomic_backend_mutation(globals()[_mutation_name])

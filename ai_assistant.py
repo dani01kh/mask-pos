@@ -402,7 +402,7 @@ def ask_gemini(*, api_key: str, model: str, question: str, context: str,
             }, timeout=timeout,
         )
         if response.status_code == 429:
-            raise RuntimeError("Free Gemini quota reached. Try again after Google's quota resets. No charge was made.")
+            raise RuntimeError("Gemini's request limit was reached. Try again later and check your Google AI Studio project's quota and billing settings.")
         if response.status_code in (401, 403):
             raise RuntimeError("Gemini rejected this API key. Check that it belongs to a free-tier project with billing disabled.")
         if response.status_code >= 400:
@@ -471,6 +471,38 @@ def describe_action(action: dict) -> str:
     return f"{labels.get(name, name)}\n\n{details}".strip()
 
 
+def build_assistant_report(args: dict, db_path, reports_folder) -> dict:
+    if not db_path or not reports_folder:
+        raise ValueError("The local database and reports folder are required.")
+    try:
+        start = datetime.strptime(str(args.get("start_date") or ""), "%Y-%m-%d")
+        end_inclusive = datetime.strptime(str(args.get("end_date") or ""), "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("Report dates must use YYYY-MM-DD.") from exc
+    if end_inclusive < start:
+        raise ValueError("The report end date cannot be before the start date.")
+    if (end_inclusive.date() - start.date()).days > 366:
+        raise ValueError("Assistant reports are limited to 367 days at a time.")
+    end_exclusive = end_inclusive + timedelta(days=1)
+    stamp = f"range_{start.strftime('%Y%m%d')}_to_{end_inclusive.strftime('%Y%m%d')}"
+    output_format = str(args.get("format") or "xlsx").strip().lower()
+    import daily_report
+    if output_format == "xlsx":
+        result = daily_report.build_sales_report_excel_range(
+            str(db_path), str(reports_folder), start, end_exclusive, custom_stamp=stamp,
+        )
+    elif output_format == "pdf":
+        result = daily_report.build_cash_drawer_pdf(
+            str(db_path), str(reports_folder), start_date=start, end_date=end_exclusive, custom_stamp=stamp,
+        )
+    else:
+        raise ValueError("Report format must be xlsx or pdf.")
+    path = str((result or {}).get("path") or "").strip()
+    if not path:
+        raise RuntimeError("The report generator did not return a saved file.")
+    return {"path": path, "start_date": start.strftime("%Y-%m-%d"), "end_date": end_inclusive.strftime("%Y-%m-%d")}
+
+
 def execute_approved_action(action: dict, *, db_path: str | Path | None = None,
                             reports_folder: str | Path | None = None) -> str:
     """Execute one user-confirmed action through the existing backend rules."""
@@ -486,35 +518,9 @@ def execute_approved_action(action: dict, *, db_path: str | Path | None = None,
     barcode = str(args.get("barcode") or "").strip()
 
     if name == "create_business_report":
-        if not db_path or not reports_folder:
-            raise ValueError("The local database and reports folder are required.")
-        try:
-            start = datetime.strptime(str(args.get("start_date") or ""), "%Y-%m-%d")
-            end_inclusive = datetime.strptime(str(args.get("end_date") or ""), "%Y-%m-%d")
-        except ValueError as exc:
-            raise ValueError("Report dates must use YYYY-MM-DD.") from exc
-        if end_inclusive < start:
-            raise ValueError("The report end date cannot be before the start date.")
-        if (end_inclusive.date() - start.date()).days > 366:
-            raise ValueError("Assistant reports are limited to 367 days at a time.")
-        end_exclusive = end_inclusive + timedelta(days=1)
-        stamp = f"range_{start.strftime('%Y%m%d')}_to_{end_inclusive.strftime('%Y%m%d')}"
-        output_format = str(args.get("format") or "xlsx").strip().lower()
-        import daily_report
-        if output_format == "xlsx":
-            result = daily_report.build_sales_report_excel_range(
-                str(db_path), str(reports_folder), start, end_exclusive, custom_stamp=stamp,
-            )
-        elif output_format == "pdf":
-            result = daily_report.build_cash_drawer_pdf(
-                str(db_path), str(reports_folder), start_date=start, end_date=end_exclusive, custom_stamp=stamp,
-            )
-        else:
-            raise ValueError("Report format must be xlsx or pdf.")
-        path = str((result or {}).get("path") or "").strip()
-        if not path:
-            raise RuntimeError("The report generator did not return a saved file.")
-        return f"Report created for {start.strftime('%Y-%m-%d')} through {end_inclusive.strftime('%Y-%m-%d')}:\n{path}"
+        from backend import create_assistant_report
+        result = create_assistant_report(args, reports_folder=reports_folder, db_path=db_path)
+        return f"Report created for {result['start_date']} through {result['end_date']}:\n{result['path']}"
 
     if name == "create_product":
         if not str(args.get("name") or "").strip() or float(args.get("sell_price") or 0) < 0:

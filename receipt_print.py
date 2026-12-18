@@ -1,6 +1,17 @@
 import win32print
+from reportlab.graphics.barcode.qrencoder import QRCode, QRErrorCorrectLevel
 
-from backend import get_store_subtitle
+from backend import get_receipt_social_links, get_store_subtitle, receipt_social_caption
+from money import format_amount
+from return_policy import return_policy_receipt_lines
+
+
+def _masked_phone(value) -> str:
+    phone = str(value or "").strip()
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if len(digits) < 6:
+        return phone
+    return f"{'+' if phone.startswith('+') else ''}{digits[:3]} *** {digits[-3:]}"
 
 
 def _split_legacy(name: str) -> tuple[str, str]:
@@ -36,6 +47,7 @@ def _payment_label(value) -> str:
         "DEBIT": "Debit Card",
         "EXCHANGE": "Exchange / Store Credit",
         "STORE_CREDIT": "Store Credit",
+        "PARTIAL": "Partial payment",
         "CASH+WHISH": "Cash + Whish",
         "CASH+CARD": "Cash + Credit Card",
         "CASH+CREDIT_CARD": "Cash + Credit Card",
@@ -69,6 +81,28 @@ def _payment_breakdown(sale) -> list[tuple[str, float]]:
     return [(label, amount) for label, amount in parts if amount > 0.005]
 
 
+def _qr_raster(url: str) -> bytes:
+    """Pack a QR code and its quiet zone as an ESC/POS raster image."""
+    qr = QRCode(None, QRErrorCorrectLevel.M)
+    qr.addData(url)
+    qr.make()
+    modules = qr.getModuleCount()
+    scale = 4
+    border = 4 * scale
+    height = modules * scale + 2 * border
+    row_bytes = (height + 7) // 8
+    pixels = bytearray(row_bytes * height)
+    for row, modules_in_row in enumerate(qr.modules):
+        raster_row = bytearray(row_bytes)
+        for col, dark in enumerate(modules_in_row):
+            if dark:
+                x = border + col * scale
+                raster_row[x // 8] |= 0xF0 >> (x % 8)
+        offset = (border + row * scale) * row_bytes
+        pixels[offset:offset + scale * row_bytes] = raster_row * scale
+    return b"\x1d\x76\x30\x00" + row_bytes.to_bytes(2, "little") + height.to_bytes(2, "little") + bytes(pixels)
+
+
 def print_receipt(printer_name: str, shop_name: str, sale, items):
     # Header lines
     name1, legacy_sub = _split_legacy(shop_name)
@@ -96,6 +130,9 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     shift_id = sale.get("shift_id", "")
     if shift_id:
         lines.append(f"Shift:{shift_id}")
+    if str(sale.get("customer_phone", "") or "").strip():
+        lines.append(f"Customer: {sale.get('customer_name') or 'Customer'}")
+        lines.append(f"Phone: {_masked_phone(sale.get('customer_phone'))}")
     lines.append("-" * 32)
 
     # Items
@@ -120,7 +157,7 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
         total_calc += line_total
         # format: NAME xQTY ..... $TOTAL
         left = f"{name} x{qty}"
-        right = f"${line_total:.2f}"
+        right = f"{format_amount(line_total)}"
         dots = "." * max(1, 32 - len(left) - len(right))
         lines.append(f"{left}{dots}{right}")
 
@@ -141,32 +178,70 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     except Exception:
         credit_amt = 0.0
 
-    if discount_amt > 0.009:
-        lines.append(f"SUBTOTAL: ${pre_subtotal:.2f}")
-        lines.append(f"DISCOUNT: -${discount_amt:.2f}")
+    try:
+        loyalty_discount = max(0.0, float(sale.get("loyalty_discount_amount", 0.0) or 0.0))
+    except Exception:
+        loyalty_discount = 0.0
+    try:
+        points_discount = max(0.0, float(sale.get("loyalty_points_discount_amount", 0.0) or 0.0))
+    except Exception:
+        points_discount = 0.0
+    other_discount = max(0.0, round(discount_amt - loyalty_discount - points_discount, 2))
+    if other_discount > 0.009 or loyalty_discount > 0.009 or points_discount > 0.009:
+        lines.append(f"SUBTOTAL: {format_amount(pre_subtotal)}")
+    if other_discount > 0.009:
+        lines.append(f"DISCOUNT: -{format_amount(other_discount)}")
+    if loyalty_discount > 0.009:
+        lines.append(f"LOYALTY ({float(sale.get('loyalty_discount_pct', 0) or 0):g}%): -{format_amount(loyalty_discount)}")
+    if points_discount > 0.009:
+        lines.append(f"POINTS REWARD: -{format_amount(points_discount)}")
     if credit_amt > 0.009:
-        lines.append(f"EXCHANGE CREDIT: -${credit_amt:.2f}")
-    lines.append(f"TOTAL: ${sale_total:.2f}")
+        lines.append(f"EXCHANGE CREDIT: -{format_amount(credit_amt)}")
+    lines.append(f"TOTAL: {format_amount(sale_total)}")
+    if str(sale.get("payment_method", "")).upper() == "PARTIAL":
+        paid = _note_float(sale.get("notes", ""), "BALANCE_INITIAL")
+        lines.append(f"FIRST PAYMENT: {format_amount(paid)}")
+        lines.append(f"BALANCE AT SALE: {format_amount(max(0, sale_total - paid))}")
     payment_breakdown = _payment_breakdown(sale)
     if len(payment_breakdown) > 1:
         for label, amount in payment_breakdown:
-            lines.append(f"{label}: ${amount:.2f}")
+            lines.append(f"{label}: {format_amount(amount)}")
     wheel_prize = _wheel_prize_for_sale(sale)
     if wheel_prize:
         lines.append("")
         lines.append(f"Wheel prize: {wheel_prize}")
+    reward_message = str(sale.get("loyalty_reward_message", "") or "").strip()
+    if reward_message:
+        lines.append("")
+        lines.append(reward_message)
+    points_redeemed = int(sale.get("loyalty_points_redeemed", 0) or 0)
+    if points_redeemed > 0:
+        lines.append(f"Used {points_redeemed} loyalty points")
     lines.append("")
+    policy_lines = return_policy_receipt_lines(sale)
+    lines.extend(policy_lines)
+    if policy_lines:
+        lines.append("")
     lines.append("Thank you!")
     lines.append("")
     lines.append("")
 
-    text = "\r\n".join(lines)
+    data = "\r\n".join(lines).encode("utf-8", errors="ignore")
+    social_links = get_receipt_social_links()
+    if social_links:
+        data += b"\x1b\x61\x01"  # Center the QR codes and captions.
+        data += b"Follow us\r\n"
+        for platform, url in social_links.items():
+            caption, handle = receipt_social_caption(platform, url)
+            text_lines = [caption, handle] if handle else [caption]
+            data += _qr_raster(url) + b"\r\n" + "\r\n".join(text_lines).encode("ascii") + b"\r\n\r\n"
+        data += b"\x1b\x61\x00\r\n"
 
     hPrinter = win32print.OpenPrinter(printer_name)
     try:
         win32print.StartDocPrinter(hPrinter, 1, ("Receipt", None, "RAW"))
         win32print.StartPagePrinter(hPrinter)
-        win32print.WritePrinter(hPrinter, text.encode("utf-8", errors="ignore"))
+        win32print.WritePrinter(hPrinter, data)
         win32print.EndPagePrinter(hPrinter)
         win32print.EndDocPrinter(hPrinter)
     finally:

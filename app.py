@@ -7,12 +7,17 @@ from tkinter import ttk, messagebox, simpledialog
 import os
 import sys
 import json
+import hashlib
 import shutil
 import copy
 import math
 import random
+import uuid
+from collections import Counter
 from pathlib import Path
 from datetime import datetime, date, timedelta  # must be before _save_pending_exchange_credit
+from money import amount as money_amount, allocate_discount, decimal_amount, format_amount, whole_amount
+from pos_offers import barcode_groups, merge_match_key, mixed_bundle_discounts
 
 _SINGLE_INSTANCE_HANDLE = None
 
@@ -49,12 +54,15 @@ def _show_startup_message(title: str, message: str) -> None:
 def _acquire_single_instance() -> None:
     """Prevent two POS windows from using the same register DB at once."""
     global _SINGLE_INSTANCE_HANDLE
+    data_dir = Path(os.environ.get("MASKPOS_DATA_DIR") or BASE_DIR).resolve()
     if _SINGLE_INSTANCE_HANDLE is not None:
         return
     try:
         import ctypes
         kernel32 = ctypes.windll.kernel32
         mutex_name = "Global\\MaskPOS_Single_Register_Instance"
+        if data_dir != Path(BASE_DIR).resolve():
+            mutex_name += "_" + hashlib.sha256(os.fsencode(os.path.normcase(data_dir))).hexdigest()[:24]
         handle = kernel32.CreateMutexW(None, False, mutex_name)
         if not handle:
             raise OSError("CreateMutexW failed")
@@ -70,7 +78,7 @@ def _acquire_single_instance() -> None:
         pass
     try:
         import msvcrt
-        lock_path = os.path.join(BASE_DIR, "maskpos.lock")
+        lock_path = data_dir / "maskpos.lock"
         handle = open(lock_path, "a+b")
         handle.seek(0)
         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
@@ -108,7 +116,9 @@ def _release_single_instance() -> None:
 
 
 def data_path(filename: str) -> str:
-    return os.path.join(BASE_DIR, filename)
+    override = os.environ.get("MASKPOS_DATA_DIR")
+    directory = Path(override).expanduser().resolve() if override else Path(BASE_DIR)
+    return str(directory / filename)
 
 
 def bundled_data_path(filename: str) -> str:
@@ -124,6 +134,8 @@ def resource_path(filename: str) -> str:
 
 
 def _ensure_packaged_runtime_file(filename: str) -> None:
+    if not getattr(sys, "frozen", False):
+        return
     src = bundled_data_path(filename)
     dst = data_path(filename)
     if src == dst or not os.path.exists(src):
@@ -224,6 +236,22 @@ def _save_pending_exchange_credit(amount: float, origin_sale_ids=None, return_id
         pass
 
 
+def _register_credit_after_sale(credit: float, applied_credit: float, bon_codes=None) -> float:
+    """Return the credit that should remain loaded in the cashier register.
+
+    A scanned bon belongs to one customer and must be unloaded when their sale
+    finishes. Any unused value already remains on the bon itself in the
+    database, ready to be scanned again later. Immediate exchange credit keeps
+    its previous session behavior so a customer can continue choosing items.
+    """
+    if bon_codes:
+        return 0.0
+    try:
+        return round(max(0.0, float(credit or 0.0) - float(applied_credit or 0.0)), 2)
+    except Exception:
+        return 0.0
+
+
 def _local_db_available_or_warn(action_name: str) -> bool:
     """Return True if local pos.db exists; in CONNECT mode, warn and return False.
     Some tools (like raw-SQL exports) only make sense on HOST/Standalone.
@@ -295,9 +323,13 @@ from backend import (
     cloud_sync_status,
     cloud_sync_now,
     connection_role, is_connected, last_ok_age_seconds, stop_backend,
-    add_product, find_product_by_barcode, adjust_stock,
+    add_product, find_product_by_barcode, find_product_by_barcode_any, adjust_stock, receive_stock,
     list_products, update_product, update_product_details, list_inventory_movements,
+    list_quick_products, update_product_barcode, restore_product,
     create_sale, get_sale_receipt_data,
+    get_loyalty_program, set_loyalty_program,
+    get_customer_by_phone, upsert_customer, get_customer_loyalty_status,
+    list_customers, get_customer_analytics,
     delete_product,
     _range_bounds,
     analytics_kpis_range,
@@ -337,13 +369,17 @@ from backend import (
     set_store_name,
     get_store_subtitle,
     set_store_subtitle,
+    get_receipt_social_links,
+    set_receipt_social_links,
+    get_return_exchange_days,
+    set_return_exchange_days,
     get_lbp_per_usd,
     set_lbp_per_usd,
-    get_daily_report_email_config,
-    set_daily_report_email_config,
-    send_daily_report_email,
-    mark_daily_report_email_sent,
-    trigger_daily_report_email_on_host,
+    get_whatsapp_config,
+    set_whatsapp_config,
+    send_daily_report_whatsapp,
+    mark_daily_report_whatsapp_sent,
+    trigger_daily_report_whatsapp_on_host,
     discover_hosts,
     discover_hosts_scan_http,
     get_seasonal_sale_enabled,
@@ -352,6 +388,11 @@ from backend import (
     set_seasonal_sale_item,
     set_seasonal_sale_price_item,
     update_seasonal_sale_items,
+    get_or_create_quick_product,
+    check_register_checkout,
+    get_register_prices, get_saved_offer_definitions, save_offer_definition,
+    list_partial_payments, collect_partial_payment, reverse_partial_payment,
+    resume_background_services,
     remove_seasonal_sale_item,
     clear_seasonal_sales,
     get_bundle_offers_enabled,
@@ -370,6 +411,13 @@ from backend import (
     recreate_and_repair_product,
     get_ai_assistant_config,
     set_ai_assistant_config,
+)
+from return_policy import (
+    add_return_window_override,
+    append_return_policy_snapshot,
+    normalize_return_window_days,
+    return_policy_for_sale,
+    return_policy_status_text,
 )
 
 from ai_assistant import (
@@ -600,9 +648,48 @@ def open_and_print_in_thread(pdf_path: str, callback):
 
 def money(x) -> str:
     try:
-        return f"${float(x):.2f}"
+        return format_amount(x)
     except Exception:
+        return "$0"
+
+
+def sale_price(value) -> float:
+    value = decimal_amount(value)
+    if value < 0 or value != value.to_integral_value():
+        raise ValueError("Enter a non-negative whole dollar price.")
+    return float(value)
+
+
+def stock_quantity(value) -> int:
+    value = decimal_amount(value)
+    if value != value.to_integral_value():
+        raise ValueError("Enter a whole number of units.")
+    return int(value)
+
+
+def register_money(value):
+    try:
+        return f"${float(value):.2f}"
+    except (TypeError, ValueError):
         return "$0.00"
+
+
+def gift_receipt_item_name(value) -> str:
+    """Remove POS promotion labels from an item name on gift receipts only."""
+    name = str(value or "").strip()
+    patterns = (
+        r"\s*\(SALE\s+-?\d+(?:\.\d+)?%\)\s*$",
+        r"\s*\(OFFER\s+\d+\s*/\s*\$?\d+(?:\.\d+)?\)\s*$",
+    )
+    changed = True
+    while changed and name:
+        changed = False
+        for pattern in patterns:
+            clean = re.sub(pattern, "", name, flags=re.IGNORECASE).strip()
+            if clean != name:
+                name = clean
+                changed = True
+    return name
 
 
 def money_round_up(x) -> float:
@@ -615,9 +702,24 @@ def money_round_up(x) -> float:
 
 def whole_money_round_up(x) -> float:
     try:
-        return float(math.ceil(max(0.0, float(x)) - 1e-9))
+        # The register's existing discount rule rounds the charged line up to a dollar.
+        return whole_amount(max(0, decimal_amount(x).quantize(decimal_amount("0.000000001"))))
     except Exception:
         return 0.0
+
+
+def seasonal_unit_price(regular_price, offer) -> float:
+    if offer["type"] == "price":
+        return money_amount(offer["price"])
+    return float(decimal_amount(regular_price) * (1 - decimal_amount(offer["pct"]) / 100))
+
+
+def catalog_name_key(name) -> str:
+    return " ".join(str(name or "").split()).casefold()
+
+
+def catalog_duplicate_key(product):
+    return merge_match_key(product["name"], product["sell_price"])
 
 
 def lbp_money(x) -> str:
@@ -1336,6 +1438,9 @@ class MaskPOS(tk.Tk):
         # connection UI state
         self._prev_connected = True
         self._disconnect_modal_shown = False
+        self._cloud_probe_running = False
+        self._cloud_probe_ready = False
+        self._cloud_probe_result = None
 
         self._build_layout()
         if UI.COMPACT:
@@ -1349,10 +1454,11 @@ class MaskPOS(tk.Tk):
             pass
         self.bind_all("<Key>", self._global_key_handler)
         self.bind_all("<F11>", lambda _e: self.toggle_fullscreen())
-        self.bind_all("<Escape>", lambda _e: self.exit_fullscreen())
+        self.bind_all("<Escape>", self._on_escape)
 
         # crash recovery: prompt if a shift was left open
-        self.after(300, self._check_unclosed_shift)
+        if not os.environ.get("MASKPOS_UPDATE_NONCE"):
+            self.after(300, self._check_unclosed_shift)
 
         # auto-refresh UI (no manual Refresh needed)
         self.after(2500, self._ui_tick)
@@ -1360,6 +1466,7 @@ class MaskPOS(tk.Tk):
         self._daily_report_email_last_attempt = ""
         self._daily_report_email_last_attempt_ts = 0.0
         self._daily_report_email_sending = False
+        self._daily_report_schedule_running = False
         self.after(5000, self._daily_report_email_tick)
         self._update_check_running = False
         self.after(15000, lambda: self.check_for_app_update(silent=True))
@@ -1433,6 +1540,7 @@ class MaskPOS(tk.Tk):
         self.shift_history_page = None
         self.returns_page = None
         self.offers_page = None
+        self.customers_page = None
         self.settings_page = None
         self.ai_assistant_page = None
         self.inventory_tools_page = None
@@ -1453,6 +1561,7 @@ class MaskPOS(tk.Tk):
             "ShiftHistoryPage": lambda: ShiftHistoryPage(self.content_scroll_inner),
             "ReturnsPage": lambda: ReturnsPage(self.content_scroll_inner, cashier_page=self.cashier_page),
             "OffersPage": lambda: OffersPage(self.content_scroll_inner),
+            "CustomersPage": lambda: CustomersPage(self.content_scroll_inner),
             "SettingsPage": lambda: SettingsPage(self.content_scroll_inner),
             "AIAssistantPage": lambda: AIAssistantPage(self.content_scroll_inner),
             "InventoryToolsPage": lambda: InventoryToolsPage(self.content_scroll_inner),
@@ -1465,6 +1574,7 @@ class MaskPOS(tk.Tk):
             "ShiftHistoryPage": "shift_history_page",
             "ReturnsPage": "returns_page",
             "OffersPage": "offers_page",
+            "CustomersPage": "customers_page",
             "SettingsPage": "settings_page",
             "AIAssistantPage": "ai_assistant_page",
             "InventoryToolsPage": "inventory_tools_page",
@@ -1479,7 +1589,7 @@ class MaskPOS(tk.Tk):
                 self.toggle_sidebar()
         except Exception:
             pass
-        self.show_page("CashierPage")
+        self.show_page("CashierPage", warn_if_shift_closed=False)
 
     def _get_page(self, page_name: str):
         page = self.pages.get(page_name)
@@ -1536,6 +1646,7 @@ class MaskPOS(tk.Tk):
 
         items.insert(2, ("#", "Shift History", "ShiftHistoryPage"))
         items.insert(max(0, len(items) - 1), ("$", "Offers", "OffersPage"))
+        items.insert(max(0, len(items) - 1), ("C", "Customers", "CustomersPage"))
 
         for icon, label, page in items:
             btn = tk.Frame(
@@ -1681,12 +1792,13 @@ class MaskPOS(tk.Tk):
                 if icon_lbl: icon_lbl.configure(bg=UI.SIDEBAR, fg="#e5e7eb")
                 if text_lbl: text_lbl.configure(bg=UI.SIDEBAR, fg="#e5e7eb")
 
-    def show_page(self, page_name: str):
+    def show_page(self, page_name: str, *, warn_if_shift_closed=True):
         # Hard lock: Cash Register requires an open shift
         if page_name == "CashierPage":
             try:
                 if get_open_shift() is None:
-                    messagebox.showwarning("Shift required", "No shift is open. Open a shift first.")
+                    if warn_if_shift_closed:
+                        messagebox.showwarning("Shift required", "No shift is open. Open a shift first.")
                     page_name = "ShiftsPage"
             except Exception:
                 pass
@@ -1727,6 +1839,16 @@ class MaskPOS(tk.Tk):
                 self.offers_page.refresh_credit_status()
             except Exception:
                 pass
+        if page_name == "CustomersPage":
+            try:
+                self.customers_page.refresh()
+            except Exception:
+                pass
+        if page_name == "ReturnsPage":
+            try:
+                self.returns_page.refresh_exchange_status()
+            except Exception:
+                pass
 
     def _ui_tick(self):
         """Periodic UI refresh for pages that show changing DB data."""
@@ -1752,7 +1874,9 @@ class MaskPOS(tk.Tk):
         except Exception:
             pass
         try:
-            backup_pos_db()
+            # Do not make the window wait on an off-site network upload.
+            # Scheduled background backups handle the off-site copy.
+            backup_pos_db(upload_offsite=False)
         except Exception:
             pass
         try:
@@ -1842,9 +1966,10 @@ class MaskPOS(tk.Tk):
             try:
                 zip_path = app_update.download_update(info, progress=progress)
             except Exception as exc:
+                error = str(exc)
                 try:
-                    self.after(0, lambda: messagebox.showwarning("App update", f"Download failed.\n{exc}"))
-                    self.after(0, lambda: set_status(f"Download failed: {exc}"))
+                    self.after(0, lambda: messagebox.showwarning("App update", f"Download failed.\n{error}"))
+                    self.after(0, lambda: set_status(f"Download failed: {error}"))
                 except Exception:
                     pass
                 return
@@ -1856,24 +1981,24 @@ class MaskPOS(tk.Tk):
                 ):
                     set_status("Update downloaded but not installed.")
                     return
-                try:
-                    if backend_mode() != "connect":
-                        set_status("Creating a safety backup before updating...")
-                        if not backup_pos_db(upload_offsite=False):
-                            raise RuntimeError(
-                                "The safety backup could not be verified, so the update was cancelled. "
-                                "Your current app and database were not changed."
-                            )
+                waiting = tk.Toplevel(self)
+                waiting.title("Preparing update")
+                waiting.transient(self)
+                waiting.resizable(False, False)
+                waiting.protocol("WM_DELETE_WINDOW", lambda: None)
+                ttk.Label(waiting, text="Preparing the update. Mask POS will close when the installer is ready.",
+                          padding=(18, 12)).pack()
+                indicator = ttk.Progressbar(waiting, mode="indeterminate", length=320)
+                indicator.pack(padx=18, pady=(0, 14))
+                indicator.start()
+                waiting.grab_set()
 
-                    set_status("Installing update...")
-                    app_update.launch_installer(
-                        zip_path,
-                        BASE_DIR,
-                        restart_exe=sys.executable,
-                        parent_pid=os.getpid(),
-                        expected_version=str(info.get("version") or ""),
-                        expected_sha256=str(info.get("asset_sha256") or ""),
-                    )
+                def finish_install(error=None):
+                    if error is not None:
+                        waiting.destroy()
+                        set_status(f"Install failed: {error}")
+                        messagebox.showwarning("App update", f"Could not start installer.\n{error}", parent=self)
+                        return
                     try:
                         stop_backend()
                     except Exception:
@@ -1883,9 +2008,28 @@ class MaskPOS(tk.Tk):
                     except Exception:
                         pass
                     os._exit(0)
-                except Exception as exc:
-                    messagebox.showwarning("App update", f"Could not start installer.\n{exc}")
-                    set_status(f"Install failed: {exc}")
+
+                def prepare_install():
+                    try:
+                        if backend_mode() != "connect":
+                            self.after(0, set_status, "Creating a safety backup before updating...")
+                            if not backup_pos_db(upload_offsite=False):
+                                raise RuntimeError("The safety backup could not be verified.")
+                        self.after(0, set_status, "Waiting for the update installer...")
+                        app_update.launch_installer(
+                            zip_path,
+                            BASE_DIR,
+                            restart_exe=sys.executable,
+                            parent_pid=os.getpid(),
+                            expected_version=str(info.get("version") or ""),
+                            expected_sha256=str(info.get("asset_sha256") or ""),
+                        )
+                    except Exception as exc:
+                        self.after(0, finish_install, str(exc))
+                        return
+                    self.after(0, finish_install)
+
+                threading.Thread(target=prepare_install, daemon=True).start()
 
             try:
                 self.after(0, install_now)
@@ -2042,14 +2186,41 @@ class MaskPOS(tk.Tk):
                 now = time.time()
                 cached = getattr(self, "_cloud_status_cache", None)
                 last = float(getattr(self, "_cloud_status_last", 0.0) or 0.0)
-                if cached is None or (now - last) >= 5.0:
-                    try:
-                        cached = cloud_sync_status(probe=True)
-                    except Exception as e:
-                        cached = {"online": False, "pending": 0, "last_error": str(e)}
+                if bool(getattr(self, "_cloud_probe_ready", False)):
+                    cached = getattr(self, "_cloud_probe_result", None) or {
+                        "online": False,
+                        "pending": 0,
+                        "last_error": "Cloud status probe failed",
+                    }
                     self._cloud_status_cache = cached
                     self._cloud_status_last = now
+                    last = now
+                    self._cloud_probe_ready = False
 
+                # A weak connection can make a probe take several seconds.
+                # Keep network work off Tk's UI thread so scans and Enter still
+                # respond immediately.
+                if (cached is None or (now - last) >= 5.0) and not bool(
+                    getattr(self, "_cloud_probe_running", False)
+                ):
+                    self._cloud_probe_running = True
+
+                    def _probe_cloud_status():
+                        try:
+                            result = cloud_sync_status(probe=True)
+                        except Exception as e:
+                            result = {"online": False, "pending": 0, "last_error": str(e)}
+                        self._cloud_probe_result = result
+                        self._cloud_probe_ready = True
+                        self._cloud_probe_running = False
+
+                    threading.Thread(
+                        target=_probe_cloud_status,
+                        name="MaskPOS-cloud-status",
+                        daemon=True,
+                    ).start()
+
+                cached = cached or {"online": None, "pending": 0}
                 online = cached.get("online")
                 pending = int(cached.get("pending") or 0)
                 if hasattr(self, "conn_status_label") and self.conn_status_label:
@@ -2101,54 +2272,54 @@ class MaskPOS(tk.Tk):
             if backend_mode() == "connect":
                 self._daily_report_email_sending = True
                 try:
-                    ok, msg = trigger_daily_report_email_on_host(day, source, force)
+                    ok, msg = trigger_daily_report_whatsapp_on_host(day, source, force)
                     if ok:
                         if not silent:
-                            messagebox.showinfo("Daily report emailed", msg)
+                            messagebox.showinfo("Daily report sent", msg)
                         return True
                     else:
                         if not silent:
-                            messagebox.showwarning("Daily report email", msg)
+                            messagebox.showwarning("Daily report WhatsApp", msg)
                         return False
                 finally:
                     self._daily_report_email_sending = False
         except Exception as ex:
             if not silent:
-                messagebox.showerror("Daily report", f"Could not trigger email from host.\n\n{ex}")
+                messagebox.showerror("Daily report", f"Could not trigger WhatsApp from host.\n\n{ex}")
             return False
 
-        cfg = get_daily_report_email_config()
-        if not bool(cfg.get("enabled", True)):
+        cfg = get_whatsapp_config()
+        if not bool(cfg.get("enabled", False)):
             if not silent:
-                messagebox.showinfo("Daily report", "Daily report email is disabled in Settings.")
+                messagebox.showinfo("Daily report", "Daily report WhatsApp is disabled in Settings.")
             return False
         if (not force) and source == "schedule" and str(cfg.get("last_auto_sent_date") or "") == day:
             return True
         if (not force) and source not in ("close", "schedule") and str(cfg.get("last_sent_date") or "") == day:
             if not silent:
-                messagebox.showinfo("Daily report", f"The daily report for {day} was already emailed.")
+                messagebox.showinfo("Daily report", f"The daily report for {day} was already sent on WhatsApp.")
             return True
 
         missing = []
-        if not str(cfg.get("sender_email") or "").strip():
-            missing.append("sender email")
-        if not str(cfg.get("smtp_username") or "").strip():
-            missing.append("SMTP username")
-        if not str(cfg.get("smtp_password") or "").strip():
-            missing.append("SMTP app password")
+        if not str(cfg.get("phone_number_id") or "").strip():
+            missing.append("Phone Number ID")
+        if not str(cfg.get("access_token") or "").strip():
+            missing.append("access token")
+        if not (cfg.get("recipients") or []):
+            missing.append("recipient phone number")
         if missing:
             if not silent:
                 messagebox.showwarning(
-                    "Daily report email",
-                    "The Excel report can be generated, but email is not configured yet.\n\n"
+                    "Daily report WhatsApp",
+                    "The report can be generated, but WhatsApp is not configured yet.\n\n"
                     "Missing: " + ", ".join(missing) + "\n\n"
-                    "Go to Settings > Daily Report Email."
+                    "Go to Settings > Daily Report WhatsApp."
                 )
             return False
 
         if (not force) and bool(getattr(self, "_daily_report_email_sending", False)):
             if (not silent) and source not in ("close", "schedule"):
-                messagebox.showinfo("Daily report", "The daily report email is already being sent.")
+                messagebox.showinfo("Daily report", "The daily report WhatsApp is already being sent.")
             return True
 
         self._daily_report_email_sending = True
@@ -2170,26 +2341,26 @@ class MaskPOS(tk.Tk):
             subject = f"Mask POS Daily Sales Report - {day}"
             body = self._email_report_body(day, summary, drawer_summary)
             attachments = [result.get("path", ""), drawer_pdf.get("path", "")]
-            ok, msg = send_daily_report_email(subject, body, attachments, cfg.get("recipients"))
+            ok, msg = send_daily_report_whatsapp(subject, body, attachments, cfg.get("recipients"))
             if ok:
                 try:
-                    mark_daily_report_email_sent(day, source=source)
+                    mark_daily_report_whatsapp_sent(day, source=source)
                 except Exception:
                     pass
                 if not silent:
-                    messagebox.showinfo("Daily report emailed", msg)
+                    messagebox.showinfo("Daily report sent", msg)
                 return True
 
             if not silent:
-                messagebox.showwarning("Daily report email", msg)
+                messagebox.showwarning("Daily report WhatsApp", msg)
             return False
         finally:
             self._daily_report_email_sending = False
 
     def _daily_report_email_tick(self):
         try:
-            cfg = get_daily_report_email_config()
-            if not bool(cfg.get("enabled", True)):
+            cfg = get_whatsapp_config()
+            if not bool(cfg.get("enabled", False)):
                 return
 
             now = datetime.now()
@@ -2215,7 +2386,23 @@ class MaskPOS(tk.Tk):
                 return
             self._daily_report_email_last_attempt = attempt_key
             self._daily_report_email_last_attempt_ts = now_ts
-            self.send_daily_report_email_for_day(day, source="schedule", silent=True)
+            if bool(getattr(self, "_daily_report_schedule_running", False)):
+                return
+            self._daily_report_schedule_running = True
+
+            def _send_scheduled_report():
+                try:
+                    self.send_daily_report_email_for_day(day, source="schedule", silent=True)
+                finally:
+                    self._daily_report_schedule_running = False
+
+            # Report generation, WhatsApp uploads, and host calls can all be slow. They
+            # must not pause checkout while the scheduled report is sent.
+            threading.Thread(
+                target=_send_scheduled_report,
+                name="MaskPOS-daily-report",
+                daemon=True,
+            ).start()
         finally:
             try:
                 self.after(30000, self._daily_report_email_tick)
@@ -2273,9 +2460,19 @@ class MaskPOS(tk.Tk):
         except Exception:
             pass
 
+    def _on_escape(self, event):
+        if event.widget.winfo_toplevel() is not self:
+            return
+        if self.exit_fullscreen() == "break":
+            return "break"
+        if self._active_page == "CashierPage":
+            return self._global_key_handler(event)
+
     def _global_key_handler(self, event):
         key = event.keysym
         ch = event.char or ""
+        if event.widget.winfo_toplevel() is not self:
+            return
 
         if key == "F1":
             try:
@@ -2283,6 +2480,12 @@ class MaskPOS(tk.Tk):
             except Exception:
                 pass
             return "break"
+
+        if getattr(self, "_active_page", "") == "CashierPage" and self.cashier_page._partial_payments_visible():
+            if key == "Escape":
+                self.cashier_page.close_partial_payments()
+                return "break"
+            return
 
         if key.lower() == "z" and (int(getattr(event, "state", 0) or 0) & 0x4):
             if getattr(self, "_active_page", "") == "CashierPage":
@@ -2296,21 +2499,37 @@ class MaskPOS(tk.Tk):
         try:
             if getattr(self, "_active_page", "") == "CashierPage" and hasattr(self, "cashier_page"):
                 w = event.widget
+                if key == "F2" and getattr(self.cashier_page, "_stage", "cart") == "cart":
+                    self.cashier_page.search_entry.focus_set()
+                    self.cashier_page.search_entry.select_range(0, tk.END)
+                    return "break"
+                if key == "F3":
+                    self.cashier_page.add_quick_item()
+                    return "break"
+                if key == "F4":
+                    self.cashier_page.set_line_discount()
+                    return "break"
+
+                if key == "Tab" and w is self.cashier_page.scan_entry and self.cashier_page._stage == "cart":
+                    try:
+                        self.cashier_page.open_customer_shortcut()
+                    except Exception:
+                        pass
+                    return "break"
 
                 # If typing in an Entry, let that Entry own the keystrokes.
                 # This is especially important for scan_entry: scanners type the
                 # barcode into the field and press Enter, so the global scan
                 # buffer must not process the same scan a second time.
-                if isinstance(w, tk.Entry):
-                    if hasattr(self.cashier_page, "scan_entry") and w is self.cashier_page.scan_entry:
-                        if key == "Escape":
-                            try:
-                                self.cashier_page.cancel_sale()
-                            except Exception:
-                                pass
-                        return
-                    elif key != "Escape":
-                        return
+                if key == "Escape":
+                    if self.cashier_page._stage in ("review", "cash"):
+                        self.cashier_page._hide_right_panels()
+                        return "break"
+                    self.cashier_page.cancel_sale()
+                    return "break"
+
+                if isinstance(w, (tk.Entry, ttk.Entry, ttk.Combobox)):
+                    return
 
                 if key in ("plus", "KP_Add"):
                     try:
@@ -2339,17 +2558,11 @@ class MaskPOS(tk.Tk):
                         pass
                     else:
                         try:
-                            self.cashier_page.invoke_primary_action()
+                            self.cashier_page.advance_checkout_with_enter()
                         except Exception:
                             pass
-                        return
+                        return "break"
 
-                if key == "Escape":
-                    try:
-                        self.cashier_page.cancel_sale()
-                    except Exception:
-                        pass
-                    return
         except Exception:
             pass
 
@@ -2422,6 +2635,11 @@ class MaskPOS(tk.Tk):
 # ---------------- CASHIER PAGE ----------------
 
 class CashierPage(tk.Frame):
+    QUICK_ITEM_NAMES = (
+        "Jacket", "Shoes", "T-shirt", "Jeans", "Hoodie", "Pants",
+        "Shirt", "Shorts", "Sweater", "Socks", "Hat", "Bag",
+    )
+
     def __init__(self, parent):
         super().__init__(parent, bg=UI.CONTENT_BG)
         self.cart_lines = []
@@ -2431,6 +2649,7 @@ class CashierPage(tk.Frame):
         self._recovered_cart = False
         self._undo_stack = []
         self._pending_scan_qty = 1
+        self._recent_quick_item_names = []
         pending_credit = _load_pending_exchange_credit()
         self.exchange_credit = float(pending_credit.get("amount") or 0.0)
         self.exchange_origin_sale_ids = list(pending_credit.get("origin_sale_ids") or [])
@@ -2442,10 +2661,24 @@ class CashierPage(tk.Frame):
         self._wheel_spinning = False
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
+        self._order_discount = None
         self._wheel_receipt_label = ""
+        self.checkout_customer = None
+        self.checkout_loyalty = None
+        self._customer_skipped = False
+        self._checkout_loyalty_discount_amount = 0.0
+        self._checkout_use_points = False
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
+        self._checkout_use_points = False
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
 
         self._processing_sale = False
         self._shift_locked = False
+        self._shift_probe_running = False
+        self._shift_probe_ready = False
+        self._shift_probe_result = None
         self._primary_enabled_requested = True
         self._primary_label = "Checkout"
         self._primary_cmd = self.checkout
@@ -2454,11 +2687,7 @@ class CashierPage(tk.Frame):
         self.refresh_cart()
         self._update_held_order_button()
         if self._recovered_cart:
-            self.after(350, lambda: messagebox.showinfo(
-                "Cart recovered",
-                "The unfinished cart from the previous session was restored.",
-                parent=self,
-            ))
+            self.cart_count_lbl.configure(text=f"{self.cart_count_lbl.cget('text')} · Cart recovered")
 
     def _load_cashier_recovery(self):
         try:
@@ -2473,7 +2702,16 @@ class CashierPage(tk.Frame):
             self._recovered_cart = bool(lines)
             self._wheel_prize_claimed = bool(active.get("wheel_prize_claimed", False))
             self._wheel_discount_pct = float(active.get("wheel_discount_pct") or 0.0)
+            self._order_discount = active.get("order_discount")
             self._wheel_receipt_label = str(active.get("wheel_receipt_label") or "")
+            saved_customer = active.get("customer")
+            self.checkout_customer = dict(saved_customer) if isinstance(saved_customer, dict) else None
+            self._customer_skipped = bool(active.get("customer_skipped", False))
+            if self.checkout_customer and self.checkout_customer.get("id"):
+                try:
+                    self.checkout_loyalty = get_customer_loyalty_status(int(self.checkout_customer["id"]))
+                except Exception:
+                    self.checkout_loyalty = None
 
             held = []
             for raw_order in (raw.get("held_orders") or [])[:50]:
@@ -2497,7 +2735,10 @@ class CashierPage(tk.Frame):
             "lines": copy.deepcopy(self.cart_lines) if include_active else [],
             "wheel_prize_claimed": bool(getattr(self, "_wheel_prize_claimed", False)) if include_active else False,
             "wheel_discount_pct": float(getattr(self, "_wheel_discount_pct", 0.0) or 0.0) if include_active else 0.0,
+            "order_discount": self._order_discount if include_active else None,
             "wheel_receipt_label": str(getattr(self, "_wheel_receipt_label", "") or "") if include_active else "",
+            "customer": copy.deepcopy(getattr(self, "checkout_customer", None)) if include_active else None,
+            "customer_skipped": bool(getattr(self, "_customer_skipped", False)) if include_active else False,
         }
         payload = {
             "version": 1,
@@ -2541,11 +2782,16 @@ class CashierPage(tk.Frame):
     def show_shortcut_help(self):
         messagebox.showinfo(
             "Cash Register Shortcuts",
-            "F1  Show this help\nCtrl+Z  Undo last cart change\n+ / -  Change selected quantity\n"
-            "Delete  Remove selected item\nEnter  Continue checkout\nEscape  Cancel/back\n\n"
+            "F1  Show this help\nF2  Find a product\nF3  Quick item\nF4  Discount\nCtrl+Z  Undo last cart change\n+ / -  Change selected quantity\n"
+            "Delete  Remove selected item\nTab from barcode field  Add/find customer\nEnter  Continue checkout\nEscape  Cancel/back\n\n"
             "Smart quantity: type 5* and press Enter, then scan the product.",
             parent=self,
         )
+
+    def open_returns_page(self):
+        root = self.winfo_toplevel()
+        if hasattr(root, "show_page"):
+            root.show_page("ReturnsPage")
 
     def _build(self):
 
@@ -2582,6 +2828,7 @@ class CashierPage(tk.Frame):
         UI.style_entry(self.scan_entry, bg="#ffffff")
         self.scan_entry.grid(row=0, column=1, sticky="ew", padx=(8, 8), ipady=(4 if UI.COMPACT else 7))
         self.scan_entry.bind("<Return>", self._scan_entry_return)
+        self.scan_entry.bind("<KP_Enter>", self._scan_entry_return)
 
         GhostButton(scan_row, "Reprint", self.open_reprint_popup).grid(row=0, column=2, sticky="e", padx=(0, 8))
         GhostButton(scan_row, "Quick item", self.add_quick_item).grid(row=0, column=3, sticky="e")
@@ -2638,7 +2885,7 @@ class CashierPage(tk.Frame):
         self.tree.heading("item", text="Item")
         self.tree.heading("price", text="Price")
         self.tree.heading("qty", text="Qty")
-        self.tree.heading("disc", text="Disc %")
+        self.tree.heading("disc", text="Discount")
         self.tree.heading("subtotal", text="Subtotal")
         self.tree.column("item", width=360, minwidth=180, anchor="w", stretch=True)
         self.tree.column("price", width=96, minwidth=78, anchor="e", stretch=False)
@@ -2706,6 +2953,7 @@ class CashierPage(tk.Frame):
             fg=UI.TEXT
         )
         self.total_label = self.total_lbl  # alias for older code paths
+        self.offer_status_lbl = tk.Label(bottom_row, bg=UI.CARD, fg="#b45309", wraplength=370, justify="left")
         self.total_lbl.grid(row=0, column=0, sticky="w")
 
         self.pending_credit_lbl = tk.Label(
@@ -2737,7 +2985,7 @@ class CashierPage(tk.Frame):
         self.right_title_lbl = tk.Label(right.inner, text="Find Product", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT)
         self.right_title_lbl.pack(anchor="w")
 
-        # This stack will host: picker_frame (default), review_frame, cash_frame
+        # Panels for product search, checkout and customer balances.
         self.right_stack = tk.Frame(right.inner, bg=UI.CARD)
         self.right_stack.pack(fill="both", expand=True)
 
@@ -2754,10 +3002,12 @@ class CashierPage(tk.Frame):
         search_row.grid(row=0, column=0, sticky="ew", pady=(12, 10))
         search_row.grid_columnconfigure(0, weight=1)
 
-        self.search_entry = tk.Entry(search_row, font=UI.FONT_MD)
+        self._picker_query = tk.StringVar()
+        self.search_entry = tk.Entry(search_row, textvariable=self._picker_query, font=UI.FONT_MD)
         UI.style_entry(self.search_entry, bg=UI.SURFACE)
         self.search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 10), ipady=6)
-        self.search_entry.bind("<KeyRelease>", lambda e: self.refresh_picker())
+        for key in ("<Return>", "<KP_Enter>"):
+            self.search_entry.bind(key, self._add_from_picker_keyboard)
 
         GhostButton(search_row, "Search", self.refresh_picker).grid(
             row=0, column=1, sticky="e")
@@ -2786,6 +3036,9 @@ class CashierPage(tk.Frame):
         picker_scroll.grid(row=0, column=1, sticky="ns")
 
         self.picker_tree.bind("<Double-1>", lambda e: self.add_selected_product())
+        for key in ("<Return>", "<KP_Enter>"):
+            self.picker_tree.bind(key, self._add_from_picker_keyboard)
+        self._picker_query.trace_add("write", lambda *_: self.refresh_picker())
 
         btn_row = tk.Frame(self.picker_frame, bg=UI.CARD)
         btn_row.grid(row=2, column=0, sticky="ew", pady=(10, 0))
@@ -2808,6 +3061,7 @@ class CashierPage(tk.Frame):
         # Frames created later:
         self.review_frame = None
         self.cash_frame = None
+        self.partial_payments_panel = None
 
         self.refresh_picker()
         # --- Bottom action bar (pinned and bigger) ---
@@ -2832,6 +3086,13 @@ class CashierPage(tk.Frame):
         self._btn_spin_wheel = GhostButton(left_actions, "Spin Wheel", self.open_spin_wheel)
         self._btn_undo = GhostButton(left_actions, "Undo", self.undo_last_cart_action)
         self._btn_clear_cart = GhostButton(left_actions, "Clear Cart", self.clear_cart)
+        self._btn_returns = PrimaryButton(
+            left_actions,
+            "Returns",
+            self.open_returns_page,
+            bg=UI.SUCCESS,
+            activebackground="#15803d",
+        )
         self._btn_line_disc.pack(side="left")
         self._btn_hold_order.pack(side="left", padx=(12, 0))
         self._btn_held_orders.pack(side="left", padx=(12, 0))
@@ -2839,15 +3100,20 @@ class CashierPage(tk.Frame):
         self._btn_spin_wheel.pack(side="left", padx=(12, 0))
         self._btn_undo.pack(side="left", padx=(12, 0))
         self._btn_clear_cart.pack(side="left", padx=(12, 0))
+        self._btn_returns.pack(side="left", padx=(12, 0))
 
+        checkout_summary = tk.Frame(right_actions, bg=UI.CARD)
+        checkout_summary.pack(side="left", padx=(0, 12))
+        self.partial_payments_btn = GhostButton(checkout_summary, "Partial Payments", self.toggle_partial_payments)
+        self.partial_payments_btn.pack(side="left", padx=(0, 10))
         self.checkout_amount_lbl = tk.Label(
-            right_actions,
+            checkout_summary,
             text="$0.00",
             font=("Segoe UI", 11 if UI.COMPACT else 15, "bold"),
             bg=UI.CARD,
             fg=UI.TEXT,
         )
-        self.checkout_amount_lbl.pack(side="left", padx=(0, 12))
+        self.checkout_amount_lbl.pack(side="left")
 
         self.primary_action_btn = PrimaryButton(right_actions, "Checkout", self.checkout)
         try:
@@ -2856,29 +3122,23 @@ class CashierPage(tk.Frame):
             pass
         self.primary_action_btn.pack(side="right")
 
+        action_bar_wrapped = False
+
         def _wrap_action_bar(_evt=None):
-            try:
-                w = bar.winfo_width()
-                if w and w < 720:
-                    right_actions.pack_forget()
-                    left_actions.pack_forget()
-                    right_actions.pack(side="top", fill="x", expand=False, pady=(0, 8))
-                    left_actions.pack(side="top", fill="x", expand=True)
-                    self.checkout_amount_lbl.pack_configure(side="top", anchor="e", padx=(0, 0), pady=(0, 4 if UI.COMPACT else 8))
-                    self.primary_action_btn.pack_configure(side="top", fill="x")
-                    self._btn_line_disc.pack_configure(side="left", fill="x", expand=True)
-                    self._btn_clear_cart.pack_configure(side="left", fill="x", expand=True)
-                else:
-                    right_actions.pack_forget()
-                    left_actions.pack_forget()
-                    left_actions.pack(side="left", fill="x", expand=True)
-                    right_actions.pack(side="right")
-                    self.checkout_amount_lbl.pack_configure(side="left", anchor="center", padx=(0, 12), pady=0)
-                    self.primary_action_btn.pack_configure(side="right", fill="none")
-                    self._btn_line_disc.pack_configure(side="left", fill="none", expand=False)
-                    self._btn_clear_cart.pack_configure(side="left", fill="none", expand=False)
-            except Exception:
-                pass
+            nonlocal action_bar_wrapped
+            width = bar.winfo_width()
+            wrap = width < left_actions.winfo_reqwidth() + right_actions.winfo_reqwidth() + 12
+            if width <= 1 or wrap == action_bar_wrapped:
+                return
+            action_bar_wrapped = wrap
+            right_actions.pack_forget()
+            left_actions.pack_forget()
+            if wrap:
+                right_actions.pack(side="top", fill="x", pady=(0, 8))
+                left_actions.pack(side="top", fill="x")
+            else:
+                left_actions.pack(side="left", fill="x", expand=True)
+                right_actions.pack(side="right")
 
         bar.bind("<Configure>", _wrap_action_bar)
         _wrap_action_bar()
@@ -2910,9 +3170,13 @@ class CashierPage(tk.Frame):
                 if body_w and body_w < 860:
                     body.grid_columnconfigure(0, weight=1)
                     body.grid_columnconfigure(1, weight=0)
-                    body.grid_rowconfigure(0, weight=3)
-                    body.grid_rowconfigure(1, weight=2)
-                    left.grid_configure(row=0, column=0, sticky="nsew", padx=0, pady=(0, 8))
+                    cart_only = self._stage == "cart" and not self._partial_payments_visible()
+                    body.grid_rowconfigure(0, weight=3 if cart_only else 0)
+                    body.grid_rowconfigure(1, weight=2 if cart_only else 1)
+                    if cart_only:
+                        left.grid_configure(row=0, column=0, sticky="nsew", padx=0, pady=(0, 8))
+                    else:
+                        left.grid_remove()
                     right.grid_configure(row=1, column=0, sticky="nsew", padx=0, pady=0)
                 else:
                     body.grid_columnconfigure(0, weight=3)
@@ -2937,6 +3201,7 @@ class CashierPage(tk.Frame):
             except Exception:
                 return
 
+        self._relayout_register = _clamp_layout
         self.bind("<Configure>", _clamp_layout)
         try:
             self.master.bind("<Configure>", _clamp_layout)
@@ -3090,7 +3355,7 @@ class CashierPage(tk.Frame):
             return
         if not messagebox.askyesno(
                 "Clear store credit",
-                f"Remove the pending store credit of {money(current)}?\n\nThis only clears the unused credit waiting in this register."
+                f"Remove the pending store credit of {register_money(current)}?\n\nThis only clears the unused credit waiting in this register."
         ):
             return
         self.exchange_credit = 0.0
@@ -3176,8 +3441,8 @@ class CashierPage(tk.Frame):
         if current > 0.005 and not getattr(self, "exchange_bon_codes", []):
             if not messagebox.askyesno(
                     "Replace pending credit",
-                    f"The register already has pending exchange credit of {money(current)}.\n\n"
-                    f"Replace it with bon {code} ({money(remaining)})?"):
+                    f"The register already has pending exchange credit of {register_money(current)}.\n\n"
+                    f"Replace it with bon {code} ({register_money(remaining)})?"):
                 return True
             self.exchange_credit = 0.0
             self.exchange_origin_sale_ids = []
@@ -3214,7 +3479,7 @@ class CashierPage(tk.Frame):
         self._sync_bon_credit_balance()
         self.refresh_cart()
         if not silent:
-            messagebox.showinfo("Bon loaded", f"Loaded {code}: {money(remaining)}")
+            messagebox.showinfo("Bon loaded", f"Loaded {code}: {register_money(remaining)}")
         try:
             self.scan_entry.focus_set()
         except Exception:
@@ -3253,167 +3518,202 @@ class CashierPage(tk.Frame):
     def _shift_lock_tick(self):
         """Disable checkout if no shift is open (cashier-proof hard lock)."""
         try:
-            open_shift_row = None
-            try:
-                open_shift_row = get_open_shift()
-            except Exception:
-                open_shift_row = None
+            if bool(getattr(self, "_shift_probe_ready", False)):
+                locked = getattr(self, "_shift_probe_result", None)
+                self._shift_probe_ready = False
+                if locked is not None:
+                    self._shift_locked = bool(locked)
 
-            locked = (open_shift_row is None)
-            self._shift_locked = bool(locked)
+                    if hasattr(self, "primary_action_btn") and self.primary_action_btn is not None:
+                        try:
+                            self._apply_primary_state()
+                        except Exception:
+                            pass
 
-            # Primary button is the final checkout action
-            if hasattr(self, "primary_action_btn") and self.primary_action_btn is not None:
-                try:
-                    self._apply_primary_state()
-                except Exception:
-                    pass
+                    if hasattr(self, "proceed_btn") and self.proceed_btn is not None:
+                        self.proceed_btn.config(state=("disabled" if locked else "normal"))
 
-            # If you have a separate 'Proceed' button, lock it too
-            if hasattr(self, "proceed_btn") and self.proceed_btn is not None:
-                if locked:
-                    self.proceed_btn.config(state="disabled")
-                else:
-                    self.proceed_btn.config(state="normal")
+            # A busy SQLite database or JOIN connection can take seconds.
+            # Probe in the background so the cashier UI never freezes.
+            if not bool(getattr(self, "_shift_probe_running", False)):
+                self._shift_probe_running = True
+
+                def _probe_shift():
+                    try:
+                        result = (get_open_shift() is None)
+                    except Exception:
+                        # Keep the last known lock state during a transient error.
+                        result = None
+                    self._shift_probe_result = result
+                    self._shift_probe_ready = True
+                    self._shift_probe_running = False
+
+                threading.Thread(
+                    target=_probe_shift,
+                    name="MaskPOS-shift-status",
+                    daemon=True,
+                ).start()
         finally:
             try:
                 self.after(900, self._shift_lock_tick)
             except Exception:
                 pass
 
-    def _prompt_quick_item(self, title: str = "Quick item", scanned_barcode: str = ""):
-        """Prompt for a one-off item (name + price) and optionally keep the scanned barcode."""
+    def _prompt_quick_item(self, title="Quick item", scanned_barcode=""):
         win = tk.Toplevel(self)
+        win.withdraw()
         win.title(title)
-        try:
-            win.transient(self.winfo_toplevel())
-        except Exception:
-            pass
-        win.grab_set()
+        win.transient(self.winfo_toplevel())
+        box = Card(win, padx=22, pady=20)
+        box.pack(fill="both", expand=True, padx=10, pady=10)
+        price = tk.StringVar()
+        name = tk.StringVar()
+        barcode = tk.StringVar(value=scanned_barcode)
+        form = box.inner
+        form.grid_columnconfigure(1, weight=1)
+        form.grid_rowconfigure(2, weight=1)
 
-        outer = tk.Frame(win, padx=12, pady=12)
-        outer.pack(fill="both", expand=True)
+        def field(row, label, value):
+            tk.Label(form, text=label, bg=UI.CARD).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=4)
+            entry = ttk.Entry(form, textvariable=value, width=28)
+            entry.grid(row=row, column=1, sticky="ew", pady=4)
+            return entry
 
-        normalized_barcode = normalize_item_barcode(scanned_barcode)
+        price_entry = field(0, "Price", price)
+        name_entry = field(1, "Item name (optional)", name)
+        picker = tk.Frame(form, bg=UI.CARD)
+        picker.grid(row=2, column=1, sticky="nsew", pady=(0, 6))
+        suggestions = tk.Listbox(picker, height=8, font=UI.FONT_MD, exportselection=False, takefocus=False)
+        suggestions.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(picker, orient="vertical", command=suggestions.yview)
+        scrollbar.pack(side="right", fill="y")
+        suggestions.configure(yscrollcommand=scrollbar.set)
+        barcode_entry = field(3, "Barcode (saves to Products)", barcode)
+        result = None
 
-        # Fields
-        row = 0
-        if normalized_barcode:
-            tk.Label(outer, text="Barcode:", font=UI.FONT_MD).grid(row=row, column=0, sticky="w", pady=(0, 6))
-            bc_entry = tk.Entry(outer, font=UI.FONT_MD, width=28)
-            bc_entry.grid(row=row + 1, column=0, sticky="ew", pady=(0, 10))
-            bc_entry.insert(0, normalized_barcode)
-            row += 2
-        else:
-            bc_entry = None
+        choices = {}
+        for label in (*self._recent_quick_item_names, *self.QUICK_ITEM_NAMES):
+            choices.setdefault(catalog_name_key(label), label)
 
-        tk.Label(outer, text="Item name:", font=UI.FONT_MD).grid(row=row, column=0, sticky="w", pady=(0, 6))
-        name_entry = tk.Entry(outer, font=UI.FONT_MD, width=28)
-        name_entry.grid(row=row + 1, column=0, sticky="ew", pady=(0, 10))
-        row += 2
+        def refresh_suggestions(*_args):
+            prefix = catalog_name_key(name.get())
+            matches = [label for key, label in choices.items() if key != prefix and key.startswith(prefix)]
+            if prefix in choices:
+                matches.insert(0, choices[prefix])
+            suggestions.delete(0, tk.END)
+            if matches:
+                suggestions.insert(tk.END, *matches)
+                if prefix:
+                    suggestions.selection_set(0)
 
-        tk.Label(outer, text="Item price:", font=UI.FONT_MD).grid(row=row, column=0, sticky="w", pady=(0, 6))
-        price_entry = tk.Entry(outer, font=UI.FONT_MD, width=28)
-        price_entry.grid(row=row + 1, column=0, sticky="ew")
-        row += 2
+        def move_selection(delta):
+            size = suggestions.size()
+            if size:
+                selected = suggestions.curselection()
+                index = max(0, min(size - 1, selected[0] + delta)) if selected else (0 if delta > 0 else size - 1)
+                suggestions.selection_clear(0, tk.END)
+                suggestions.selection_set(index)
+                suggestions.see(index)
+            return "break"
 
-        outer.grid_columnconfigure(0, weight=1)
+        def choose_name(_event, *, submit=False):
+            selected = suggestions.curselection()
+            if selected:
+                name.set(suggestions.get(selected[0]))
+            if not price.get().strip():
+                price_entry.focus_set()
+            elif submit:
+                add()
+            else:
+                barcode_entry.focus_set()
+            return "break"
 
-        # Buttons
-        btns = tk.Frame(outer)
-        btns.grid(row=row, column=0, sticky="e", pady=(12, 0))
-
-        result = {"ok": False, "name": "", "price": 0.0, "barcode": normalized_barcode}
-
-        def _ok():
-            barcode_value = normalized_barcode
-            if bc_entry is not None:
-                barcode_value = _digits_only(bc_entry.get() or "")
-                if not barcode_value:
-                    messagebox.showerror("Quick item", "Barcode must be 13 digits or fewer. Short barcodes are saved as 13 digits by adding zeros on the right. The app still checks the legacy leading-zero match during lookup.")
-                    bc_entry.focus_set()
-                    return
-
-            name = (name_entry.get() or "").strip()
-            price_str = (price_entry.get() or "").strip()
-            if not name:
-                messagebox.showerror("Quick item", "Please enter an item name.")
-                name_entry.focus_set()
-                return
+        def add():
+            nonlocal result
+            code = barcode.get().strip()
+            item_name = " ".join(name.get().split())
             try:
-                price = float(price_str)
-            except Exception:
-                messagebox.showerror("Quick item", "Please enter a valid price.")
+                item_price = sale_price(price.get().strip())
+                if item_price < 0:
+                    raise ValueError()
+            except ValueError:
+                messagebox.showerror("Quick item", "Enter a whole dollar price.", parent=win)
                 price_entry.focus_set()
                 return
-            result.update({"ok": True, "name": name, "price": float(price), "barcode": barcode_value})
+            if code and (not re.fullmatch(r"[0-9]{1,13}", code) or not item_name):
+                messagebox.showerror("Quick item", "Enter the product name and a barcode of up to 13 digits.", parent=win)
+                (name_entry if not item_name else barcode_entry).focus_set()
+                return
+            if item_name and catalog_name_key(item_name) != "quick item":
+                key = catalog_name_key(item_name)
+                recent = [label for label in self._recent_quick_item_names if catalog_name_key(label) != key]
+                self._recent_quick_item_names = [item_name, *recent][:12]
+            result = {"name": item_name or "Quick item", "price": item_price, "barcode": code}
             win.destroy()
 
-        def _cancel():
-            win.destroy()
+        actions = tk.Frame(box.inner, bg=UI.CARD)
+        actions.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        GhostButton(actions, "Cancel", win.destroy).pack(side="right")
+        PrimaryButton(actions, "Add to sale", add).pack(side="right", padx=(0, 8))
 
-        ttk.Button(btns, text="OK", command=_ok).pack(side="left", padx=(0, 8))
-        ttk.Button(btns, text="Cancel", command=_cancel).pack(side="left")
+        def add_with_enter(event):
+            if event.widget is price_entry and barcode.get().strip() and not name.get().strip():
+                name_entry.focus_set()
+            else:
+                add()
+            return "break"
 
-        # Enter/Esc shortcuts
-        win.bind("<Return>", lambda e: _ok())
-        win.bind("<Escape>", lambda e: _cancel())
-
-        # Position near center of parent
-        try:
-            win.update_idletasks()
-            pw = self.winfo_toplevel()
-            x = pw.winfo_rootx() + (pw.winfo_width() // 2) - (win.winfo_width() // 2)
-            y = pw.winfo_rooty() + (pw.winfo_height() // 2) - (win.winfo_height() // 2)
-            win.geometry(f"+{max(x, 10)}+{max(y, 10)}")
-        except Exception:
-            pass
-
-        if bc_entry is not None:
-            name_entry.focus_set()
-        else:
-            name_entry.focus_set()
-        win.wait_window()
-
-        if not result["ok"]:
-            return None
+        name.trace_add("write", refresh_suggestions)
+        refresh_suggestions()
+        name_entry.bind("<Down>", lambda _event: move_selection(1))
+        name_entry.bind("<Up>", lambda _event: move_selection(-1))
+        name_entry.bind("<Tab>", choose_name)
+        suggestions.bind("<ButtonRelease-1>", choose_name)
+        for key in ("<Return>", "<KP_Enter>"):
+            name_entry.bind(key, lambda event: choose_name(event, submit=True))
+            price_entry.bind(key, add_with_enter)
+            barcode_entry.bind(key, add_with_enter)
+        win.bind("<Escape>", lambda _event: win.destroy())
+        win.update_idletasks()
+        width = max(560, win.winfo_reqwidth())
+        height = max(400, win.winfo_reqheight())
+        x = max(0, (win.winfo_screenwidth() - width) // 2)
+        y = max(0, (win.winfo_screenheight() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.deiconify()
+        win.grab_set()
+        price_entry.focus_set()
+        self.wait_window(win)
         return result
 
     def add_or_increment_quick_item(self, name: str, price: float, barcode: str | None = None):
-        name_clean = str(name).strip()
-        price_val = float(price)
-        bc = normalize_item_barcode(barcode or "")
-        self._remember_cart_state()
+        if self._processing_sale:
+            return
+        name_clean = " ".join(name.split())
+        price = money_amount(price)
+        bc = _digits_only(barcode or "")
+        qty = self._begin_cart_add()
 
         for line in self.cart_lines:
-            if (line.get("product_id") is None) or bool(line.get("is_quick", False)):
-                existing_name = str(line.get("name") or "").strip().lower()
-                existing_price = float(line.get("price") or 0.0)
-                if existing_name == name_clean.lower() and abs(existing_price - price_val) < 0.0001:
-                    line["qty"] += 1
-                    if bc and not line.get("barcode"):
-                        line["barcode"] = bc
-                    self._recalc_line(line)
-                    self.refresh_cart()
-                    self.refresh_picker()
-                    self.scan_entry.focus_set()
-                    return
-
-        # Not found, add new quick line
-        line = {
-            "product_id": None,
-            "name": name_clean,
-            "price": price_val,
-            "original_price": price_val,
-            "qty": 1,
-            "discount_pct": 0.0,
-            "barcode": bc or None,
-            "is_quick": True,
-        }
-        self._recalc_line(line)
-        self.cart_lines.append(line)
+            if line.get("product_id") or str(line.get("barcode") or "") != bc:
+                continue
+            if (" ".join(str(line.get("name") or "").split()).casefold() == name_clean.casefold()
+                    and money_amount(line.get("original_price", line.get("price"))) == price
+                    and not line.get("manual_override")):
+                line["qty"] += qty
+                break
+        else:
+            self.cart_lines.append({
+                "product_id": None,
+                "name": name_clean,
+                "price": price,
+                "original_price": price,
+                "qty": qty,
+                "discount_pct": 0.0,
+                "barcode": bc or None,
+                "is_quick": True,
+            })
         self.refresh_cart()
-        self.refresh_picker()
         self.scan_entry.focus_set()
 
     def add_quick_item(self):
@@ -3424,117 +3724,14 @@ class CashierPage(tk.Frame):
         self.add_or_increment_quick_item(res["name"], res["price"], res.get("barcode"))
 
 
-    def _materialize_quick_line(self, line: dict) -> dict:
-        """Ensure a 'quick item' line has a real product_id for backend sales.
-
-        Quick/manual items are not part of the catalog, but the backend expects a valid product_id
-        in every cart line. We therefore create a real product entry (category='Quick') with stock 0,
-        then attach its product_id to this cart line.
-
-        If this fails, we raise an exception so checkout can stop cleanly (instead of breaking later).
-        """
-        if line.get("product_id"):
-            return line
-
-        name = (line.get("name") or "").strip() or "Quick item"
-        try:
-            price = float(line.get("price") or 0.0)
-        except Exception:
-            price = 0.0
-        if price < 0:
-            price = 0.0
-
-        # Creating products requires host connectivity in JOIN mode
-        if connection_role() == "JOIN" and getattr(self, "_connected", True) is False:
-            raise RuntimeError("Not connected to host, cannot save quick item.")
-
-        preferred_barcode = normalize_item_barcode(line.get("barcode") or "")
-
-        # Check if identical quick item already exists in database
-        prod = None
-        try:
-            candidates = list_products(name) or []
-            matches = []
-            for p in candidates:
-                try:
-                    p_name = str(row_get(p, "name") or "").strip()
-                    p_cat = str(row_get(p, "category") or "").strip()
-                    p_price = float(row_get(p, "sell_price") or 0.0)
-                    p_id = int(row_get(p, "id") or row_get(p, "product_id") or 0)
-                except Exception:
-                    continue
-                if p_id and p_name.lower() == name.lower() and p_cat.lower() == "quick" and abs(p_price - price) < 0.0001:
-                    matches.append(p)
-            if matches:
-                prod = max(matches, key=lambda p: int(row_get(p, "id") or row_get(p, "product_id") or 0))
-        except Exception:
-            pass
-
-        if prod:
-            pid = row_get(prod, "id") or row_get(prod, "product_id")
-            line["product_id"] = int(pid)
-            line["barcode"] = row_get(prod, "barcode") or preferred_barcode or None
-            line["is_quick"] = True
-            return line
-
-        # Create product (stock-neutral). Try to preserve the scanned barcode when possible.
-        bc_or_id = add_product(
-            name=name,
-            category="Quick",
-            brand="",
-            sell_price=price,
-            stock_qty=0,
-            low_stock_level=0,
-            barcode=(preferred_barcode or None),
-        )
-
-        # If local logic returns a numeric product id directly, use it.
-        if isinstance(bc_or_id, int):
-            line["product_id"] = bc_or_id
-            line["barcode"] = preferred_barcode or None
-            line["is_quick"] = True
-            return line
-
-        bc = str(bc_or_id)
-
-        # Otherwise, fetch the created product to obtain its real product id
-        prod = find_product_by_barcode(bc)
-        if not isinstance(prod, dict) and preferred_barcode and preferred_barcode != bc:
-            prod = find_product_by_barcode(preferred_barcode)
-        if not isinstance(prod, dict):
-            try:
-                candidates = list_products(name) or []
-                matches = []
-                for p in candidates:
-                    try:
-                        p_name = str(row_get(p, "name") or "").strip()
-                        p_cat = str(row_get(p, "category") or "").strip()
-                        p_price = float(row_get(p, "sell_price") or 0.0)
-                        p_id = int(row_get(p, "id") or row_get(p, "product_id") or 0)
-                    except Exception:
-                        continue
-                    if p_id and p_name == name and p_cat == "Quick" and abs(p_price - price) < 0.0001:
-                        matches.append(p)
-                if matches:
-                    prod = max(matches, key=lambda p: int(row_get(p, "id") or row_get(p, "product_id") or 0))
-            except Exception:
-                pass
-        pid = None
-        if isinstance(prod, dict):
-            pid = prod.get("id") or prod.get("product_id")
-        elif prod is not None:
-            try:
-                pid = row_get(prod, "id") or row_get(prod, "product_id")
-            except Exception:
-                pid = None
-        if not pid:
-            raise RuntimeError("Quick item was created but could not be fetched back from the database.")
-
-        line["product_id"] = int(pid)
-        line["barcode"] = normalize_item_barcode((row_get(prod, "barcode") if prod is not None else bc) or preferred_barcode or bc)
-
-        line["is_quick"] = True
-        return line
+    def _begin_cart_add(self):
+        if self._stage != "cart" or self._partial_payments_visible():
+            self._hide_right_panels()
+        qty = self._pending_scan_qty
+        self._pending_scan_qty = 1
+        self.right_title_lbl.configure(text="Find Product")
+        self._remember_cart_state()
+        return qty
 
     def scan_barcode(self):
         self.on_scan(None)
@@ -3558,12 +3755,7 @@ class CashierPage(tk.Frame):
             return "break"
         if not raw_scan:
             try:
-                if getattr(self, "_stage", "cart") == "cart" and self.cart_lines:
-                    self._show_review_panel()
-                    if getattr(self, "_stage", "") == "review":
-                        self.invoke_primary_action()
-                else:
-                    self.invoke_primary_action()
+                self.advance_checkout_with_enter()
             except Exception:
                 pass
             return "break"
@@ -3578,7 +3770,7 @@ class CashierPage(tk.Frame):
     def on_scan(self, event):
         barcode = self.scan_entry.get().strip()
         self.scan_entry.delete(0, tk.END)
-        if not barcode:
+        if not barcode or self._processing_sale:
             return
 
         if self._looks_like_bon_code(barcode):
@@ -3591,102 +3783,113 @@ class CashierPage(tk.Frame):
             self.scan_entry.focus_set()
             return
 
+        candidates = barcode_candidates(barcode)
+        groups = self._register_groups()
         row = None
-        for cand in barcode_candidates(barcode):
+        for cand in candidates:
+            if cand in groups:
+                self._add_merged_product(groups[cand])
+                return
             row = find_product_by_barcode(cand)
             if row:
                 break
         if not row:
-            display_barcode = normalized_barcode or _digits_only(barcode)
-            if messagebox.askyesno("Not found", f"Barcode not found: {display_barcode}\n\nAdd as a quick item?"):
-                res = self._prompt_quick_item("Quick item", scanned_barcode=(normalized_barcode or _digits_only(barcode)))
-                if not res:
-                    return
-                self.add_or_increment_quick_item(
-                    res["name"],
-                    res["price"],
-                    res.get("barcode") or normalized_barcode or _digits_only(barcode)
-                )
-                return
-            else:
-                # Bug 7 fix: user already saw the "Not found" question; no second popup needed
-                return
-
-        product_id = row["id"]
-        name = row["name"]
-        price = float(row["sell_price"])
-        qty_to_add = max(1, min(999, int(getattr(self, "_pending_scan_qty", 1) or 1)))
-        self._pending_scan_qty = 1
-        self._remember_cart_state()
-
-        for line in self.cart_lines:
-            if line["product_id"] == product_id:
-                line["qty"] += qty_to_add
-                if "discount_pct" not in line:
-                    line["discount_pct"] = 0.0
-                # Keep barcode on the line (needed for seasonal sale lookups)
-                try:
-                    if not line.get("barcode"):
-                        line["barcode"] = str(row.get("barcode") or barcode).strip()
-                except Exception:
-                    pass
-
-                # Re-apply automatic offers (does nothing if no matching offer exists)
-                try:
-                    self._apply_auto_offers_to_cart()
-                except Exception:
-                    pass
-                self._recalc_line(line)
-                self.refresh_cart()
-                self.refresh_picker()
-                return
-
-        # Seasonal sale auto-discount (barcode-based)
-        try:
-            bc_key = str(row.get("barcode") or barcode).strip()
-        except Exception:
-            bc_key = str(barcode).strip()
-
-        sale_pct = 0.0
-        sale_unit_price = 0.0
-        try:
-            if bool(get_seasonal_sale_enabled()):
-                sale_offer = get_seasonal_sales_map().get(bc_key) or {}
-                if isinstance(sale_offer, dict) and str(sale_offer.get("type") or "").lower() == "price":
-                    sale_unit_price = float(sale_offer.get("price") or 0.0)
-                elif isinstance(sale_offer, dict):
-                    sale_pct = float(sale_offer.get("pct") or 0.0)
+            archived = None
+            for cand in candidates:
+                archived = find_product_by_barcode_any(cand)
+                if archived:
+                    break
+            if archived and int(row_get(archived, "is_deleted", 0) or 0):
+                archived_name = str(row_get(archived, "name", "Archived item") or "Archived item")
+                archived_price = float(row_get(archived, "sell_price", 0.0) or 0.0)
+                archived_barcode = str(row_get(archived, "barcode", "") or "")
+                if messagebox.askyesno(
+                    "Archived item found",
+                    f"This barcode belongs to an archived item:\n\n"
+                    f"{archived_name}\nPrice: {register_money(archived_price)}\nBarcode: {archived_barcode}\n\n"
+                    "Restore it and add it to this sale?",
+                    parent=self,
+                ):
+                    try:
+                        restore_product(int(row_get(archived, "id", 0) or 0))
+                        row = find_product_by_barcode(archived_barcode)
+                    except Exception as exc:
+                        messagebox.showerror("Could not restore item", str(exc), parent=self)
+                        self.scan_entry.focus_set()
+                        return
+                    if not row:
+                        messagebox.showerror(
+                            "Could not restore item",
+                            "The item was restored but could not be loaded. Refresh Quick Items and try again.",
+                            parent=self,
+                        )
+                        self.scan_entry.focus_set()
+                        return
                 else:
-                    sale_pct = float(sale_offer or 0.0)
-        except Exception:
-            sale_pct = 0.0
-            sale_unit_price = 0.0
-        sale_pct = max(0.0, min(100.0, sale_pct))
-        if sale_unit_price <= 0.0 or sale_unit_price >= price:
-            sale_unit_price = 0.0
+                    self.scan_entry.focus_set()
+                    return
+        if not row:
+            scanned_digits = _digits_only(barcode)
+            for line in self.cart_lines:
+                if not line.get("product_id") and line.get("barcode") == scanned_digits:
+                    self.add_or_increment_quick_item(
+                        line["name"], line.get("original_price", line["price"]), scanned_digits,
+                    )
+                    return
+            res = self._prompt_quick_item("New barcode", scanned_barcode=scanned_digits)
+            if res:
+                self.add_or_increment_quick_item(res["name"], res["price"], res.get("barcode"))
+            return
 
-        line = {
-            "product_id": product_id,
-            "barcode": bc_key,
-            "name": name,
-            "price": price,
-            "original_price": price,
-            "qty": qty_to_add,
-            "discount_pct": float(sale_pct if sale_pct > 0 else 0.0),
-            "sale_pct": float(sale_pct if sale_pct > 0 else 0.0),
-            "sale_unit_price": float(sale_unit_price),
-            "sale_kind": "price" if sale_unit_price > 0 else ("percent" if sale_pct > 0 else ""),
-            "sale_applied": bool(sale_pct > 0 or sale_unit_price > 0),
-            "manual_override": False,
-        }
-        self._recalc_line(line)
-        self.cart_lines.append(line)
+        self._add_catalog_product(row)
+
+    def _register_groups(self):
         try:
-            self._apply_auto_offers_to_cart()
-        except Exception:
+            groups = get_saved_offer_definitions("catalog_groups")
+            self._product_groups = barcode_groups(groups)
+        except (OSError, RuntimeError, ValueError):
             pass
+        return getattr(self, "_product_groups", {})
+
+    def _add_merged_product(self, group_entry):
+        _key, group = group_entry
+        for barcode in group["items"]:
+            product = find_product_by_barcode(barcode)
+            if product:
+                self._add_catalog_product(product, group_entry)
+                return
+        messagebox.showwarning("Unavailable product", "None of the linked products are active. Check the group in Products.", parent=self)
+
+    def _add_catalog_product(self, product, group_entry=None):
+        if self._processing_sale:
+            return
+        qty = self._begin_cart_add()
+        product_id = int(product["id"])
+        barcode = str(product["barcode"]).strip()
+        group_entry = group_entry or getattr(self, "_product_groups", {}).get(barcode)
+        group_id, group = group_entry or (None, None)
+        for line in self.cart_lines:
+            same_product = line.get("product_id") == product_id and not group_id
+            if (group_id and line.get("catalog_group") == group_id) or same_product:
+                line["qty"] += qty
+                break
+        else:
+            self.cart_lines.append({
+                "product_id": product_id,
+                "barcode": group["primary_barcode"] if group else barcode,
+                "catalog_barcode": barcode,
+                "catalog_group": group_id,
+                "catalog_name": product["name"],
+                "catalog_price": float(product["sell_price"]),
+                "name": group["name"] if group else product["name"],
+                "price": group["price"] if group else float(product["sell_price"]),
+                "original_price": group["price"] if group else float(product["sell_price"]),
+                "qty": qty,
+                "discount_pct": 0.0,
+                "is_quick": str(row_get(product, "category") or "").strip().casefold() == "quick",
+            })
         self.refresh_cart()
-        self.refresh_picker()
+        self.scan_entry.focus_set()
 
     def _recalc_line(self, line):
         try:
@@ -3703,44 +3906,30 @@ class CashierPage(tk.Frame):
             disc = 0.0
         disc = max(0.0, min(100.0, disc))
         line["discount_pct"] = disc
-        line_total = whole_money_round_up(price * qty * (1.0 - disc / 100.0))
+        line_total = whole_money_round_up(decimal_amount(price) * qty * (1 - decimal_amount(disc) / 100))
 
-        if bool(line.get("sale_applied", False)) and str(line.get("sale_kind") or "") == "price":
-            try:
-                fixed_unit = float(line.get("sale_unit_price") or 0.0)
-            except Exception:
-                fixed_unit = 0.0
-            if 0.0 < fixed_unit < price:
-                line_total = whole_money_round_up(fixed_unit * qty)
-                line["discount_pct"] = max(0.0, min(100.0, (price - fixed_unit) / price * 100.0)) if price > 0 else 0.0
-            else:
-                line["sale_applied"] = False
-                line["sale_unit_price"] = 0.0
-                line["sale_kind"] = ""
+        if line.get("sale_applied"):
+            # Older held carts stored only the percent for a percentage offer.
+            sale_unit = line.get("sale_unit_price")
+            if not sale_unit and line.get("sale_kind") != "price":
+                sale_unit = seasonal_unit_price(price, {"type": "percent", "pct": disc})
+            if sale_unit is not None and 0 <= sale_unit < price:
+                line_total = whole_money_round_up(decimal_amount(sale_unit) * qty)
 
-        if bool(line.get("bundle_offer_applied", False)):
-            try:
-                offer_qty = int(line.get("bundle_offer_qty") or 0)
-                offer_price = float(line.get("bundle_offer_price") or 0.0)
-            except Exception:
-                offer_qty = 0
-                offer_price = 0.0
-            if qty >= offer_qty >= 2 and offer_price > 0:
-                line_total = whole_money_round_up(qty * (offer_price / offer_qty))
-            else:
-                line["bundle_offer_applied"] = False
-                line["bundle_offer_qty"] = 0
-                line["bundle_offer_price"] = 0.0
+        if line.get("bundle_offer_applied"):
+            offer = {"qty": line.get("bundle_offer_qty"), "price": line.get("bundle_offer_price")}
+            bundle_total = self._bundle_offer_total(qty, offer)
+            if bundle_total is not None:
+                line_total = bundle_total
 
-        line["line_total"] = line_total
+        discount = decimal_amount(line.get("mixed_bundle_discount", 0))
+        line["line_total"] = money_amount(max(0, decimal_amount(line_total) - discount))
 
     def set_line_discount(self):
-        sel = self.tree.selection()
-        if not sel:
-            messagebox.showinfo("Select item", "Select an item in the cart first.")
+        if self._processing_sale:
             return
-        idx = self.tree.index(sel[0])
-        if idx < 0 or idx >= len(self.cart_lines):
+        idx = self._selected_cart_index()
+        if idx is None:
             return
         line = self.cart_lines[idx]
 
@@ -3803,7 +3992,7 @@ class CashierPage(tk.Frame):
                 pass
 
         for pct in (0, 10, 20, 30, 50):
-            GhostButton(quick_btns, f"{pct}%", lambda p=pct: set_quick_discount(p)).pack(side="left", padx=(0, 6))
+            GhostButton(quick_btns, f"{pct}%", lambda p=pct: (set_quick_discount(p), apply())).pack(side="left", padx=(0, 6))
 
         hint = tk.Label(
             box.inner,
@@ -3816,9 +4005,11 @@ class CashierPage(tk.Frame):
 
         def apply():
             try:
-                new_price = float(price_e.get().strip() or "0")
+                new_price = float(decimal_amount(price_e.get().strip() or "0"))
+                if new_price != float(line.get("price") or 0):
+                    new_price = sale_price(new_price)
             except Exception:
-                messagebox.showerror("Invalid", "Unit price must be a number.")
+                messagebox.showerror("Invalid", "Enter a whole dollar selling price.")
                 return
             if new_price < 0:
                 new_price = 0.0
@@ -3871,63 +4062,91 @@ class CashierPage(tk.Frame):
         GhostButton(btns, "Cancel", win.destroy).pack(side="right")
         PrimaryButton(btns, "Apply", apply).pack(side="right", padx=(0, 10))
 
+        disc_e.focus_set()
+        disc_e.select_range(0, tk.END)
+        win.bind("<Return>", lambda _event: apply())
+        win.bind("<Escape>", lambda _event: win.destroy())
+
     def refresh_picker(self):
-        if not hasattr(self, "picker_tree"):
-            return
-        # The search box on the picker is `self.search_entry`; keep fallback for
-        # older constructors that might have used `picker_search`.
-        if hasattr(self, "search_entry"):
-            q = (self.search_entry.get() or "").strip()
-        elif hasattr(self, "picker_search"):
-            q = (self.picker_search.get() or "").strip()
-        else:
-            q = ""
-
-        rows = list_products(q)
-
-        for i in self.picker_tree.get_children():
-            self.picker_tree.delete(i)
-
-        for idx, r in enumerate(rows):
-            try:
-                p_cat = str(row_get(r, "category") or "").strip()
-                if p_cat.lower() == "quick":
-                    continue
-            except Exception:
-                pass
-            tag = "odd" if idx % 2 else "even"
-            self.picker_tree.insert("", tk.END, tags=(tag,), values=(
-                row_get(r, "barcode") or "",
-                row_get(r, "name") or "",
-                money(float(row_get(r, "sell_price") or 0)),
-                int(row_get(r, "stock_qty") or 0),
+        query = self._picker_query.get().strip().casefold()
+        groups = self._register_groups()
+        rows = list_products("") if groups else list_products(query)
+        tree = self.picker_tree
+        tree.delete(*tree.get_children())
+        self._picker_rows = {}
+        grouped = {}
+        for row in rows:
+            group_entry = groups.get(str(row["barcode"]))
+            if group_entry:
+                key, _group = group_entry
+                grouped.setdefault(key, []).append(row)
+                continue
+            if groups and query and not all(
+                token in " ".join(str(row_get(row, field, "") or "").casefold()
+                                    for field in ("barcode", "name", "brand", "category", "location"))
+                for token in query.split()
+            ):
+                continue
+            iid = str(row["id"])
+            self._picker_rows[iid] = (row, None)
+            tree.insert("", tk.END, iid=iid, values=(
+                row["barcode"], row["name"], register_money(row["sell_price"]), row["stock_qty"],
             ))
+        for key, members in grouped.items():
+            group = groups[str(members[0]["barcode"])][1]
+            aliases = " ".join(group["items"])
+            names = " ".join(str(item["name"]) for item in members)
+            text = f"{group['name']} {group['primary_barcode']} {aliases} {names}".casefold()
+            if query and not all(token in text for token in query.split()):
+                continue
+            iid = f"group_{key}"
+            self._picker_rows[iid] = (members[0], (key, group))
+            tree.insert("", tk.END, iid=iid, values=(
+                group["primary_barcode"], group["name"], register_money(group["price"]),
+                sum(int(row["stock_qty"] or 0) for row in members),
+            ))
+        if query and len(self._picker_rows) == 1:
+            iid = next(iter(self._picker_rows))
+            tree.selection_set(iid)
+            tree.focus(iid)
+
+    def _add_from_picker_keyboard(self, _event):
+        if self.picker_tree.selection():
+            self.add_selected_product()
+        else:
+            children = self.picker_tree.get_children()
+            if children:
+                self.picker_tree.focus(children[0])
+                self.picker_tree.focus_set()
+        return "break"
 
     def add_selected_product(self):
-        if not hasattr(self, "picker_tree"):
+        selection = self.picker_tree.selection()
+        if not selection:
+            messagebox.showinfo("Select product", "Select the product and price you want to add.", parent=self)
             return
-        sel = self.picker_tree.selection()
-        if not sel:
-            messagebox.showinfo("Select product", "Select a product first.")
-            return
-        vals = self.picker_tree.item(sel[0], "values")
-        if not vals:
-            return
-        barcode = str(vals[0]).strip()
-        if barcode:
-            barcode13 = to_ean13(barcode)
-            self.on_product_added(barcode13)
+        self._add_catalog_product(*self._picker_rows[selection[0]])
 
     def refresh_cart(self):
-        try:
-            self._apply_auto_offers_to_cart()
-        except Exception:
-            pass
+        self._offers_ready = True
+        if any(line.get("product_id") for line in self.cart_lines):
+            try:
+                self._apply_auto_offers_to_cart()
+            except (OSError, RuntimeError, ValueError):
+                self._offers_ready = False
+        self.offer_status_lbl.configure(
+            text="" if self._offers_ready else "Prices could not be refreshed. Try Checkout again to reconnect.",
+        )
+        if self._offers_ready:
+            self.offer_status_lbl.grid_remove()
+        else:
+            self.offer_status_lbl.grid(row=2, column=0, columnspan=2, sticky="w")
 
         for i in self.tree.get_children():
             self.tree.delete(i)
 
         total = 0.0
+        names = Counter(catalog_name_key(line.get("name")) for line in self.cart_lines)
         for idx, line in enumerate(self.cart_lines):
             if "discount_pct" not in line:
                 line["discount_pct"] = 0.0
@@ -3949,7 +4168,7 @@ class CashierPage(tk.Frame):
                 try:
                     offer_qty = int(line.get("bundle_offer_qty") or 0)
                     offer_price = float(line.get("bundle_offer_price") or 0.0)
-                    disc_text = f"{offer_qty}/{money(offer_price)}"
+                    disc_text = f"{offer_qty}/{register_money(offer_price)}"
                 except Exception:
                     disc_text = "Offer"
 
@@ -3959,21 +4178,26 @@ class CashierPage(tk.Frame):
             unit_discount = max(0.0, original_unit - final_unit)
             is_discounted = unit_discount > 0.005
             item_text = str(line.get("name", ""))
+            if names[catalog_name_key(item_text)] > 1 and line.get("barcode"):
+                item_text += f" [{line['barcode']}]"
             if is_discounted:
                 effective_pct = (unit_discount / original_unit * 100.0) if original_unit > 0 else 0.0
-                item_text += f"  [WAS {money(original_unit)} → {money(final_unit)}]"
-                disc_text = f"-{money(unit_discount)} ({effective_pct:.0f}%)"
+                item_text += f"  [WAS {register_money(original_unit)} → {register_money(final_unit)}]"
+                disc_text = f"-{register_money(unit_discount)} ({effective_pct:.0f}%)"
+            if line.get("mixed_bundle_names"):
+                disc_text = "Bundle"
+                item_text += " ? " + ", ".join(line["mixed_bundle_names"])
             tag = "odd" if idx % 2 else "even"
             tags = (tag, "discounted") if is_discounted else (tag,)
             self.tree.insert("", tk.END, tags=tags, values=(
                 item_text,
-                money(final_unit),
+                register_money(final_unit),
                 int(line.get("qty") or 0),
                 disc_text,
-                money(float(line.get("line_total") or 0)),
+                register_money(float(line.get("line_total") or 0)),
             ))
 
-        self.total_label.configure(text=f"Total: {money(total)}")
+        self.total_label.configure(text=f"Total: {register_money(total)}")
         try:
             item_count = sum(int(l.get("qty") or 0) for l in self.cart_lines)
             label = "item" if item_count == 1 else "items"
@@ -3981,7 +4205,7 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
         try:
-            self.checkout_amount_lbl.configure(text=money(total))
+            self.checkout_amount_lbl.configure(text=register_money(total))
         except Exception:
             pass
         try:
@@ -3992,9 +4216,9 @@ class CashierPage(tk.Frame):
                     shown = ", ".join(str(c) for c in bon_codes[:2])
                     if len(bon_codes) > 2:
                         shown += f" +{len(bon_codes) - 2}"
-                    self.pending_credit_lbl.configure(text=f"Pending bon credit: {money(pending_credit)} ({shown})")
+                    self.pending_credit_lbl.configure(text=f"Pending bon credit: {register_money(pending_credit)} ({shown})")
                 else:
-                    self.pending_credit_lbl.configure(text=f"Pending exchange credit: {money(pending_credit)}")
+                    self.pending_credit_lbl.configure(text=f"Pending exchange credit: {register_money(pending_credit)}")
                 try:
                     self.clear_credit_btn.grid()
                 except Exception:
@@ -4013,118 +4237,85 @@ class CashierPage(tk.Frame):
         self._save_cashier_recovery()
         self._update_held_order_button()
 
-    def _bundle_offer_total(self, price: float, qty: int, offer: dict) -> float | None:
-        try:
-            offer_qty = int((offer or {}).get("qty") or 0)
-            offer_price = float((offer or {}).get("price") or 0.0)
-        except Exception:
+    def _bundle_offer_total(self, qty: int, offer: dict) -> float | None:
+        offer_qty = int(offer.get("qty") or 0)
+        if offer_qty < 2 or qty < offer_qty or not offer.get("price"):
             return None
-        if offer_qty < 2 or offer_price <= 0 or qty < offer_qty:
-            return None
-        return whole_money_round_up(int(qty) * (offer_price / offer_qty))
+        return whole_money_round_up(decimal_amount(offer["price"]) * qty / offer_qty)
 
     def _apply_auto_offers_to_cart(self):
-        """Apply/clear configured item offers on current cart lines.
-
-        Rules:
-        - Only affects catalog items (product_id set). Quick/manual items are never auto-discounted.
-        - If a line was manually edited (manual_override=True), automatic offers will NOT overwrite it.
-        - Seasonal percent discounts and bundle offers are compared; the best customer price wins.
-        """
-        try:
-            seasonal_enabled = bool(get_seasonal_sale_enabled())
-        except Exception:
-            seasonal_enabled = False
-        try:
-            sale_map = get_seasonal_sales_map()
-        except Exception:
-            sale_map = {}
-        try:
-            bundle_enabled = bool(get_bundle_offers_enabled())
-        except Exception:
-            bundle_enabled = True
-        try:
-            bundle_map = get_bundle_offers_map()
-        except Exception:
-            bundle_map = {}
-
+        sale_map, bundle_map, mixed, groups = get_register_prices()
+        self._product_groups = barcode_groups(groups)
         for line in self.cart_lines:
-            # Skip quick/manual lines
+            line["mixed_bundle_discount"] = 0.0
+            line["mixed_bundle_names"] = []
             if not line.get("product_id"):
                 continue
-            if bool(line.get("manual_override", False)):
+            barcode = str(line.get("catalog_barcode") or line.get("barcode") or "")
+            group_entry = self._product_groups.get(barcode)
+            key, group = group_entry or (None, None)
+            if group or line.get("catalog_group"):
+                line["catalog_group"] = key
+                line["barcode"] = group["primary_barcode"] if group else barcode
+                line["name"] = group["name"] if group else line.get("catalog_name", line["name"])
+                regular = group["price"] if group else line.get("catalog_price", line["price"])
+                if not line.get("manual_override"):
+                    line["price"] = regular
+                line["original_price"] = regular
+            price = float(line.get("price") or 0.0)
+            if line.get("manual_override"):
+                original = float(line.get("original_price", price))
+                if line.get("wheel_prize") or abs(price - original) > 0.001 or line.get("discount_pct"):
+                    continue
+                line["manual_override"] = False
+
+            qty = int(line["qty"])
+            barcode = str(line.get("barcode") or "").strip()
+            if not barcode:
                 continue
-
-            bc = str(line.get("barcode") or "").strip()
-            try:
-                price = float(line.get("price") or 0.0)
-                qty = int(line.get("qty") or 0)
-            except Exception:
-                price = 0.0
-                qty = 0
-
-            pct = 0.0
-            fixed_unit = 0.0
-            sale_kind = ""
-            if seasonal_enabled and bc:
-                try:
-                    sale_offer = sale_map.get(bc) or {}
-                    if isinstance(sale_offer, dict) and str(sale_offer.get("type") or "").lower() == "price":
-                        fixed_unit = float(sale_offer.get("price") or 0.0)
-                        sale_kind = "price"
-                    elif isinstance(sale_offer, dict):
-                        pct = float(sale_offer.get("pct") or 0.0)
-                        sale_kind = "percent"
-                    else:
-                        pct = float(sale_offer or 0.0)
-                        sale_kind = "percent"
-                except Exception:
-                    pct = 0.0
-                    fixed_unit = 0.0
-                    sale_kind = ""
-            pct = max(0.0, min(100.0, pct))
-            if fixed_unit <= 0.0 or fixed_unit >= price:
-                fixed_unit = 0.0
-                if sale_kind == "price":
-                    sale_kind = ""
-
-            sale_total = None
-            if fixed_unit > 0.0:
-                sale_total = whole_money_round_up(fixed_unit * qty)
-                pct = ((price - fixed_unit) / price * 100.0) if price > 0 else 0.0
-            elif pct > 0.0:
-                sale_total = whole_money_round_up(price * qty * (1.0 - pct / 100.0))
-            bundle_offer = bundle_map.get(bc) if (bundle_enabled and bc) else None
-            bundle_total = self._bundle_offer_total(price, qty, bundle_offer) if bundle_offer else None
-            regular_total = round(price * qty, 2)
-
-            use_bundle = (
-                bundle_total is not None
-                and bundle_total < regular_total - 0.005
-                and (sale_total is None or bundle_total <= sale_total + 0.005)
+            aliases = (*group["items"], group["primary_barcode"]) if group else (barcode,)
+            seasonal_options = [sale_map[code] for code in set(aliases) if code in sale_map]
+            sale_offer = min(seasonal_options, key=lambda offer: seasonal_unit_price(price, offer), default=None)
+            bundle_options = [bundle_map[code] for code in set(aliases)
+                              if code in bundle_map and self._bundle_offer_total(qty, bundle_map[code]) is not None]
+            bundle_offer = min(bundle_options, key=lambda offer: self._bundle_offer_total(qty, offer), default={})
+            regular_total = whole_money_round_up(decimal_amount(price) * qty)
+            sale_unit = seasonal_unit_price(price, sale_offer) if sale_offer else None
+            sale_total = whole_money_round_up(decimal_amount(sale_unit) * qty) if sale_unit is not None else None
+            bundle_total = self._bundle_offer_total(qty, bundle_offer)
+            use_bundle = bundle_total is not None and bundle_total < regular_total and (
+                sale_total is None or bundle_total <= sale_total
             )
+            use_sale = sale_total is not None and sale_total < regular_total and not use_bundle
 
-            use_sale = (
-                sale_total is not None
-                and sale_total < regular_total - 0.005
-                and not use_bundle
-            )
-
-            line["sale_applied"] = bool(use_sale)
-            line["sale_pct"] = float(pct if use_sale else 0.0)
-            line["sale_unit_price"] = float(fixed_unit if use_sale and sale_kind == "price" else 0.0)
-            line["sale_kind"] = sale_kind if use_sale else ""
-            line["discount_pct"] = float(pct if use_sale else 0.0)
-
-            line["bundle_offer_applied"] = bool(use_bundle)
-            if use_bundle:
-                line["bundle_offer_qty"] = int(bundle_offer.get("qty") or 0)
-                line["bundle_offer_price"] = float(bundle_offer.get("price") or 0.0)
+            line["sale_applied"] = use_sale
+            line["sale_kind"] = sale_offer["type"] if use_sale else ""
+            line["sale_unit_price"] = sale_unit if use_sale else 0.0
+            if use_sale and sale_offer["type"] == "percent":
+                line["sale_pct"] = sale_offer["pct"]
+            elif use_sale:
+                line["sale_pct"] = (price - sale_unit) / price * 100
             else:
-                line["bundle_offer_qty"] = 0
-                line["bundle_offer_price"] = 0.0
+                line["sale_pct"] = 0.0
+            line["discount_pct"] = line["sale_pct"]
+            line["bundle_offer_applied"] = use_bundle
+            line["bundle_offer_qty"] = bundle_offer["qty"] if use_bundle else 0
+            line["bundle_offer_price"] = bundle_offer["price"] if use_bundle else 0.0
 
-            self._recalc_line(line)
+        if mixed:
+            pricing = {}
+            for key, bundle in mixed.items():
+                items = {}
+                for barcode, quantity in bundle["items"].items():
+                    match = self._product_groups.get(barcode)
+                    code = match[1]["primary_barcode"] if match else barcode
+                    items[code] = items.get(code, 0) + quantity
+                pricing[key] = {**bundle, "items": items}
+            for line in self.cart_lines:
+                self._recalc_line(line)
+            for line, (discount, names) in zip(self.cart_lines, mixed_bundle_discounts(self.cart_lines, pricing, whole_dollars=True)):
+                line["mixed_bundle_discount"] = discount
+                line["mixed_bundle_names"] = names
 
     def _apply_seasonal_sale_to_cart(self):
         """Backward-compatible wrapper for older call sites."""
@@ -4160,8 +4351,6 @@ class CashierPage(tk.Frame):
                     break
             if not row:
                 return f"{label}\nThe configured free item could not be found. Please ask a manager."
-            if int(row_get(row, "stock_qty") or 0) <= 0:
-                return f"{label}\nThe configured free item is out of stock. Please ask a manager."
             line = {
                 "product_id": int(row["id"]),
                 "barcode": str(row_get(row, "barcode") or barcode).strip(),
@@ -4197,7 +4386,7 @@ class CashierPage(tk.Frame):
                     product = find_product_by_barcode(candidate)
                     if product:
                         break
-                if not product or int(row_get(product, "stock_qty") or 0) <= 0:
+                if not product:
                     continue
             prizes.append(prize)
         if not prizes:
@@ -4396,10 +4585,14 @@ class CashierPage(tk.Frame):
         self.cart_lines = []
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
+        self._order_discount = None
         self._wheel_receipt_label = ""
+        self.checkout_customer = None
+        self.checkout_loyalty = None
+        self._customer_skipped = False
+        self._checkout_loyalty_discount_amount = 0.0
+        self._hide_right_panels()
         self.refresh_cart()
-        self.refresh_picker()
-        self.scan_entry.focus()
 
     def _held_order_snapshot(self, label: str) -> dict:
         total = 0.0
@@ -4420,7 +4613,10 @@ class CashierPage(tk.Frame):
             "exchange_original_sale_id": getattr(self, "exchange_original_sale_id", None),
             "wheel_prize_claimed": bool(getattr(self, "_wheel_prize_claimed", False)),
             "wheel_discount_pct": float(getattr(self, "_wheel_discount_pct", 0.0) or 0.0),
+            "order_discount": self._order_discount,
             "wheel_receipt_label": str(getattr(self, "_wheel_receipt_label", "") or ""),
+            "customer": copy.deepcopy(getattr(self, "checkout_customer", None)),
+            "customer_skipped": bool(getattr(self, "_customer_skipped", False)),
             "total": total,
         }
 
@@ -4443,7 +4639,11 @@ class CashierPage(tk.Frame):
         self.cart_lines = []
         self._wheel_prize_claimed = False
         self._wheel_discount_pct = 0.0
+        self._order_discount = None
         self._wheel_receipt_label = ""
+        self.checkout_customer = None
+        self.checkout_loyalty = None
+        self._customer_skipped = False
         self.set_exchange_credit_balance(0.0)
         try:
             self._hide_right_panels()
@@ -4493,7 +4693,7 @@ class CashierPage(tk.Frame):
                 tree.insert("", tk.END, iid=oid, values=(
                     order.get("label") or oid,
                     item_count,
-                    money(order.get("total") or 0.0),
+                    register_money(order.get("total") or 0.0),
                     order.get("created_at") or "",
                 ))
 
@@ -4526,7 +4726,16 @@ class CashierPage(tk.Frame):
             self._persist_exchange_credit()
             self._wheel_prize_claimed = bool(order.get("wheel_prize_claimed", False))
             self._wheel_discount_pct = float(order.get("wheel_discount_pct") or 0.0)
+            self._order_discount = order.get("order_discount")
             self._wheel_receipt_label = str(order.get("wheel_receipt_label") or "")
+            saved_customer = order.get("customer")
+            self.checkout_customer = dict(saved_customer) if isinstance(saved_customer, dict) else None
+            self._customer_skipped = bool(order.get("customer_skipped", False))
+            if self.checkout_customer and self.checkout_customer.get("id"):
+                try:
+                    self.checkout_loyalty = get_customer_loyalty_status(int(self.checkout_customer["id"]))
+                except Exception:
+                    self.checkout_loyalty = None
             try:
                 self.held_orders.remove(order)
             except Exception:
@@ -4649,7 +4858,15 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
 
+    def advance_checkout_with_enter(self):
+        """Run the current register action once."""
+        if getattr(self, "_processing_sale", False):
+            return
+        self.invoke_primary_action()
+
     def cancel_sale(self):
+        if self._processing_sale:
+            return
         # ESC should safely back out without breaking the primary button flow.
         # If cart is empty, just restore focus and ensure the primary action is in a sane state.
         if len(self.cart_lines) == 0:
@@ -4667,18 +4884,46 @@ class CashierPage(tk.Frame):
         if not messagebox.askyesno("Cancel sale", "Cancel the current sale and clear the cart?"):
             return
 
-        # Clear everything and return to the cart stage (not review).
         self.clear_cart()
-        try:
-            self._hide_right_panels()
-        except Exception:
-            pass
-        try:
-            self._set_stage("cart", "Checkout", self.checkout, enabled=False)
-        except Exception:
-            pass
+
+    def _partial_payments_visible(self):
+        panel = self.partial_payments_panel
+        return panel is not None and panel.winfo_manager() == "place"
+
+    def toggle_partial_payments(self):
+        if self._partial_payments_visible():
+            self.close_partial_payments()
+            return
+        if self._processing_sale:
+            return
+        if self.partial_payments_panel is None:
+            self.partial_payments_panel = PartialPaymentsPanel(self.right_stack, self.close_partial_payments)
+        panel = self.partial_payments_panel
+        self._register_panel_title = self.right_title_lbl.cget("text")
+        self._register_panel_focus = self.focus_get()
+        self.right_title_lbl.configure(text="Partial Payments")
+        panel.place(x=0, y=0, relwidth=1, relheight=1)
+        panel.lift()
+        self.after_idle(self._relayout_register)
+        self._apply_primary_state()
+        panel.refresh()
+        panel.query.focus_set()
+
+    def close_partial_payments(self):
+        if not self._partial_payments_visible():
+            return
+        self.partial_payments_panel.place_forget()
+        self.after_idle(self._relayout_register)
+        self.right_title_lbl.configure(text=self._register_panel_title)
+        self._apply_primary_state()
+        previous_focus = self._register_panel_focus
+        if previous_focus is not None and previous_focus.winfo_exists() and previous_focus.winfo_viewable():
+            previous_focus.focus_set()
+        else:
+            self.scan_entry.focus_set()
 
     def _hide_right_panels(self):
+        self.close_partial_payments()
         try:
             if self.review_frame is not None:
                 self.review_frame.destroy()
@@ -4717,6 +4962,231 @@ class CashierPage(tk.Frame):
             self._set_stage("cart", "Checkout", self.checkout, enabled=(len(self.cart_lines) > 0))
         except Exception:
             pass
+
+    def _capture_checkout_customer(self, allow_skip=True):
+        """Find or create the customer before payment. Returns saved/skip/cancel."""
+        result = {"value": "cancel"}
+        top = self.winfo_toplevel()
+        win = tk.Toplevel(top)
+        win.title("Customer")
+        win.geometry("500x410")
+        win.minsize(440, 360)
+        win.configure(bg=UI.CONTENT_BG)
+        win.transient(top)
+        win.grab_set()
+
+        card = Card(win, padx=18, pady=18)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        HeaderBar(card.inner, "Customer", "Lebanese numbers default to +961. Use +country code for other countries.").pack(fill="x")
+
+        current = getattr(self, "checkout_customer", None) or {}
+        phone_var = tk.StringVar(value=str(row_get(current, "phone_e164", "") or ""))
+        name_var = tk.StringVar(value=str(row_get(current, "name", "") or ""))
+        status_var = tk.StringVar(value="Enter the phone number to find an existing customer.")
+
+        tk.Label(card.inner, text="Phone number", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(14, 4))
+        phone_entry = tk.Entry(card.inner, textvariable=phone_var, font=("Segoe UI", 15), bd=1, relief="solid")
+        phone_entry.pack(fill="x", ipady=7)
+        tk.Label(card.inner, text="Customer name (required the first time)", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(12, 4))
+        name_entry = tk.Entry(card.inner, textvariable=name_var, font=("Segoe UI", 15), bd=1, relief="solid")
+        name_entry.pack(fill="x", ipady=7)
+        tk.Label(card.inner, textvariable=status_var, wraplength=430, justify="left",
+                 font=UI.FONT_SM, bg=UI.CARD, fg=UI.PRIMARY).pack(anchor="w", pady=(10, 4))
+
+        def lookup(show_errors=True):
+            try:
+                found = get_customer_by_phone(phone_var.get())
+            except Exception as exc:
+                if show_errors:
+                    messagebox.showerror("Customer", str(exc), parent=win)
+                return None
+            if found:
+                name_var.set(str(row_get(found, "name", "") or ""))
+                try:
+                    loyalty = get_customer_loyalty_status(int(row_get(found, "id", 0) or 0))
+                    benefit = (loyalty or {}).get("benefit") or {}
+                except Exception:
+                    loyalty = {}
+                    benefit = {}
+                if benefit:
+                    uses_limit = row_get(benefit, "uses_limit", None)
+                    used = int(row_get(benefit, "uses_used", 0) or 0)
+                    uses_text = "unlimited uses" if uses_limit is None else f"{max(0, int(uses_limit)-used)} uses left"
+                    expiry = str(row_get(benefit, "expires_at", "") or "no expiry")
+                    status_var.set(f"Existing customer · {float(row_get(benefit, 'discount_pct', 0) or 0):g}% active · {uses_text} · until {expiry}")
+                else:
+                    point_state = (loyalty or {}).get("points") or {}
+                    program = (loyalty or {}).get("program") or {}
+                    balance = int(row_get(point_state, "balance", 0) or 0)
+                    if str(row_get(program, "program_type", "") or "").upper() == "POINTS":
+                        status_var.set(f"Existing customer · {balance} loyalty points.")
+                    else:
+                        status_var.set("Existing customer · no active loyalty discount.")
+            else:
+                status_var.set("New customer. Enter their name, then save.")
+            return found
+
+        def save():
+            found = lookup(show_errors=True)
+            if found is None and not str(name_var.get() or "").strip():
+                messagebox.showerror("Customer", "Enter the customer's name the first time.", parent=win)
+                name_entry.focus_set()
+                return
+            try:
+                customer = upsert_customer(phone_var.get(), name_var.get())
+                loyalty = get_customer_loyalty_status(int(row_get(customer, "id", 0) or 0))
+            except Exception as exc:
+                messagebox.showerror("Customer", str(exc), parent=win)
+                return
+            self.checkout_customer = dict(customer or {})
+            self.checkout_loyalty = loyalty or {}
+            self._checkout_use_points = False
+            self._customer_skipped = False
+            self._save_cashier_recovery()
+            result["value"] = "saved"
+            win.destroy()
+
+        def skip():
+            self.checkout_customer = None
+            self.checkout_loyalty = None
+            self._checkout_use_points = False
+            self._checkout_points_redeemed = 0
+            self._checkout_points_discount_amount = 0.0
+            self._customer_skipped = True
+            self._save_cashier_recovery()
+            result["value"] = "skip"
+            win.destroy()
+
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(fill="x", side="bottom", pady=(14, 0))
+        GhostButton(buttons, "Cancel", win.destroy).pack(side="right")
+        if allow_skip:
+            GhostButton(buttons, "Skip Customer", skip).pack(side="right", padx=(0, 8))
+        GhostButton(buttons, "Find", lambda: lookup(True)).pack(side="left")
+        PrimaryButton(buttons, "Save Customer", save).pack(side="right", padx=(0, 8))
+        phone_entry.bind("<Return>", lambda _e: lookup(True))
+        phone_entry.focus_set()
+        win.wait_window()
+        return result["value"]
+
+    def _clear_checkout_customer(self):
+        self.checkout_customer = None
+        self.checkout_loyalty = None
+        self._customer_skipped = False
+        self._checkout_loyalty_discount_amount = 0.0
+        self._checkout_use_points = False
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
+        self._save_cashier_recovery()
+        if getattr(self, "review_frame", None) is not None:
+            self._show_review_panel()
+
+    def open_customer_shortcut(self):
+        """Tab opens customer capture before payment; no customer means skip."""
+        if getattr(self, "_processing_sale", False):
+            return
+        stage = str(getattr(self, "_stage", "cart") or "cart")
+        if stage == "cash":
+            return
+        outcome = self._capture_checkout_customer(allow_skip=True)
+        if outcome in ("saved", "skip") and stage == "review":
+            self._show_review_panel()
+
+    def _compute_sale_lines(self):
+        sale_lines = []
+        for l in self.cart_lines:
+            # Add a clear sale label on the RECEIPT (without changing product catalog name)
+            nm = l.get("name")
+            try:
+                if bool(l.get("sale_applied", False)) and float(l.get("sale_pct") or 0) > 0:
+                    nm = f"{nm} (SALE -{float(l.get('sale_pct') or 0):.0f}%)"
+            except Exception:
+                pass
+            try:
+                if bool(l.get("bundle_offer_applied", False)):
+                    oq = int(l.get("bundle_offer_qty") or 0)
+                    op = float(l.get("bundle_offer_price") or 0.0)
+                    if oq >= 2 and op > 0:
+                        nm = f"{nm} (OFFER {oq}/{register_money(op)})"
+            except Exception:
+                pass
+
+            sale_lines.append({
+                "product_id": l.get("product_id"),
+                "barcode": str(l.get("barcode") or ""),
+                "catalog_group": l.get("catalog_group"),
+                "name": nm,
+                "price": float(l.get("price") or 0),
+                "original_price": float(l.get("original_price", l.get("price", 0)) or 0),
+                "qty": int(l.get("qty") or 0),
+                "discount_pct": float(l.get("discount_pct") or 0),
+                "line_total": float(l.get("line_total") or 0),
+                "is_quick": bool(l.get("is_quick", False)),
+            })
+
+        mode, value = self._order_discount or ("PCT", self._wheel_discount_pct)
+        pct = max(0.0, min(100.0, value)) if mode == "PCT" else 0.0
+        amt = max(0.0, value) if mode == "AMT" else 0.0
+
+        # Apply AFTER line discounts
+        base_totals = [float(x.get("line_total") or 0) for x in sale_lines]
+        base_sum = sum(base_totals)
+
+        apply_factor = None
+        if base_sum > 0:
+            if mode == "AMT":
+                if amt > 0.0:
+                    if amt > base_sum:
+                        amt = base_sum
+                    apply_factor = (base_sum - amt) / base_sum
+            else:
+                # default PCT
+                if pct > 0.0:
+                    apply_factor = 1.0 - pct / 100.0
+
+        if apply_factor is not None:
+            target_total = min(base_sum, whole_money_round_up(base_sum * apply_factor))
+            discounts = allocate_discount(base_totals, money_amount(base_sum - target_total))
+            for line, discount in zip(sale_lines, discounts):
+                line["line_total"] = money_amount(decimal_amount(line["line_total"]) - decimal_amount(discount))
+
+        # Loyalty is applied after all item and manual/order offers. Its
+        # exact amount is saved separately for receipts and analytics.
+        self._checkout_loyalty_discount_amount = 0.0
+        self._checkout_points_redeemed = 0
+        self._checkout_points_discount_amount = 0.0
+        active = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
+        loyalty_pct = max(0.0, min(100.0, float(row_get(active, "discount_pct", 0) or 0.0)))
+        loyalty_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
+        if active and loyalty_pct > 0.0 and loyalty_base > 0.0:
+            loyalty_target = whole_money_round_up(loyalty_base * (1.0 - loyalty_pct / 100.0))
+            loyalty_target = max(0.0, min(loyalty_base, loyalty_target))
+            self._checkout_loyalty_discount_amount = round(loyalty_base - loyalty_target, 2)
+            source = [float(x.get("line_total") or 0.0) for x in sale_lines]
+            shares = allocate_discount(source, self._checkout_loyalty_discount_amount)
+            for line, share in zip(sale_lines, shares):
+                line["line_total"] = money_amount(decimal_amount(line["line_total"]) - decimal_amount(share))
+
+        loyalty_state = getattr(self, "checkout_loyalty", None) or {}
+        point_program = loyalty_state.get("program") or {}
+        point_state = loyalty_state.get("points") or {}
+        if (not active and getattr(self, "_checkout_use_points", False)
+                and int(row_get(point_program, "enrollment_enabled", 0) or 0)
+                and str(row_get(point_program, "program_type", "") or "").upper() == "POINTS"):
+            required = int(row_get(point_program, "points_threshold", 0) or 0)
+            balance = int(row_get(point_state, "balance", 0) or 0)
+            reward_pct = max(0.0, min(100.0, float(row_get(point_program, "points_reward_value", 0) or 0.0)))
+            point_base = round(sum(float(x.get("line_total") or 0.0) for x in sale_lines), 2)
+            if required > 0 and balance >= required and reward_pct > 0 and point_base > 0:
+                point_target = whole_money_round_up(point_base * (1.0 - reward_pct / 100.0))
+                point_target = max(0.0, min(point_base, point_target))
+                self._checkout_points_redeemed = required
+                self._checkout_points_discount_amount = round(point_base - point_target, 2)
+                source = [float(x.get("line_total") or 0.0) for x in sale_lines]
+                shares = allocate_discount(source, self._checkout_points_discount_amount)
+                for line, share in zip(sale_lines, shares):
+                    line["line_total"] = money_amount(decimal_amount(line["line_total"]) - decimal_amount(share))
+        return sale_lines
 
     def _show_review_panel(self):
         if not self.cart_lines:
@@ -4811,13 +5281,79 @@ class CashierPage(tk.Frame):
         top_actions = tk.Frame(rf, bg=UI.CARD)
         top_actions.pack(fill="x", pady=(2, 0))
 
+        customer_box = tk.Frame(rf, bg=UI.SURFACE, highlightthickness=1, highlightbackground=UI.BORDER)
+        customer_box.pack(fill="x", pady=(10, 0), ipady=7)
+        customer_text = tk.StringVar(value="")
+        customer_status = tk.StringVar(value="")
+        customer_labels = tk.Frame(customer_box, bg=UI.SURFACE)
+        customer_labels.pack(side="left", fill="x", expand=True, padx=10)
+        tk.Label(customer_labels, textvariable=customer_text, font=UI.FONT_MD, bg=UI.SURFACE, fg=UI.TEXT).pack(anchor="w")
+        tk.Label(customer_labels, textvariable=customer_status, font=UI.FONT_SM, bg=UI.SURFACE, fg=UI.PRIMARY).pack(anchor="w")
+
+        def change_customer():
+            outcome = self._capture_checkout_customer(allow_skip=True)
+            if outcome in ("saved", "skip"):
+                self._show_review_panel()
+
+        customer_btns = tk.Frame(customer_box, bg=UI.SURFACE)
+        customer_btns.pack(side="right", padx=8)
+        GhostButton(customer_btns, "Customer", change_customer).pack(side="left")
+        if getattr(self, "checkout_customer", None):
+            GhostButton(customer_btns, "Clear", self._clear_checkout_customer).pack(side="left", padx=(6, 0))
+
+        customer = getattr(self, "checkout_customer", None) or {}
+        loyalty = getattr(self, "checkout_loyalty", None) or {}
+        benefit = loyalty.get("benefit") or {}
+        program = loyalty.get("program") or {}
+        points = loyalty.get("points") or {}
+
+        def toggle_points_reward():
+            self._checkout_use_points = not bool(getattr(self, "_checkout_use_points", False))
+            self._show_review_panel()
+
+        if customer:
+            customer_text.set(f"{row_get(customer, 'name', '') or 'Customer'} · {row_get(customer, 'phone_e164', '')}")
+            if benefit:
+                limit = row_get(benefit, "uses_limit", None)
+                used = int(row_get(benefit, "uses_used", 0) or 0)
+                left = "unlimited uses" if limit is None else f"{max(0, int(limit)-used)} uses left"
+                expiry = str(row_get(benefit, "expires_at", "") or "no expiry")
+                customer_status.set(f"Automatic {float(row_get(benefit, 'discount_pct', 0) or 0):g}% loyalty discount · {left} · {expiry}")
+            else:
+                if (int(row_get(program, "enrollment_enabled", 0) or 0)
+                        and str(row_get(program, "program_type", "DISCOUNT") or "DISCOUNT").upper() == "POINTS"):
+                    balance = int(row_get(points, "balance", 0) or 0)
+                    threshold = int(row_get(program, "points_threshold", 100) or 100)
+                    reward_pct = float(row_get(program, "points_reward_value", 10) or 10)
+                    if balance >= threshold:
+                        state = "selected" if getattr(self, "_checkout_use_points", False) else "available"
+                        customer_status.set(f"{balance} points · {reward_pct:g}% next-order reward {state}")
+                        GhostButton(
+                            customer_btns,
+                            "Remove Points" if getattr(self, "_checkout_use_points", False) else "Use Points",
+                            toggle_points_reward,
+                        ).pack(side="left", padx=(6, 0))
+                    else:
+                        customer_status.set(f"{balance} points · {max(0, threshold-balance)} more needed for {reward_pct:g}% off")
+                elif int(row_get(program, "enrollment_enabled", 0) or 0):
+                    customer_status.set(f"No active reward · purchases of {register_money(row_get(program, 'spend_threshold', 0))}+ earn the next reward")
+                else:
+                    balance = int(row_get(points, "balance", 0) or 0)
+                    customer_status.set(f"Rewards paused · saved points: {balance}" if balance else "No active reward · loyalty is paused")
+        elif getattr(self, "_customer_skipped", False):
+            customer_text.set("Customer skipped for this sale")
+            customer_status.set("No customer history or loyalty reward will be linked.")
+        else:
+            customer_text.set("No customer selected")
+            customer_status.set("Use Customer to link this sale and apply available rewards.")
+
         review_table = tk.Frame(rf, bg=UI.CARD, highlightthickness=1, highlightbackground=UI.BORDER)
         review_table.pack(fill="both", expand=True, pady=(12, 12))
 
         cols = ("item", "price", "qty", "disc", "total")
         self.review_tree = ttk.Treeview(review_table, columns=cols, show="headings", height=8)
         self.review_tree.heading("item", text="Item")
-        self.review_tree.heading("price", text="$")
+        self.review_tree.heading("price", text="Unit price")
         self.review_tree.heading("qty", text="Qty")
         self.review_tree.heading("disc", text="Disc")
         self.review_tree.heading("total", text="Total")
@@ -4831,13 +5367,6 @@ class CashierPage(tk.Frame):
         self.review_tree.pack(fill="both", expand=True)
         self.review_tree.bind("<Double-1>", lambda e: set_line_disc_selected())
 
-        self.order_disc_var = tk.DoubleVar(value=float(getattr(self, "_wheel_discount_pct", 0.0) or 0.0))
-
-        # Total discount mode:
-        # - PCT: percentage off the (already line-discounted) subtotal
-        # - AMT: fixed amount removed from the (already line-discounted) subtotal
-        self.order_disc_mode_var = tk.StringVar(value="PCT")
-        self.order_disc_amt_var = tk.DoubleVar(value=0.0)
         self.review_total_var = tk.StringVar(value="Total: $0.00")
         tk.Label(rf, textvariable=self.review_total_var, font=("Segoe UI", 18, "bold"), bg=UI.CARD,
                  fg=UI.TEXT).pack(anchor="w", pady=(0, 8))
@@ -4849,110 +5378,13 @@ class CashierPage(tk.Frame):
         tk.Label(rf, textvariable=self.review_due_var, font=("Segoe UI", 14, "bold"), bg=UI.CARD,
                  fg=UI.TEXT).pack(anchor="w", pady=(0, 10))
 
-        def compute_sale_lines(materialize: bool = False):
-            """Build sale lines from current cart.
-
-            - materialize=False: preview only (do NOT create products for quick items).
-            - materialize=True: ensure quick/manual items are saved as real products (product_id required).
-            """
-            sale_lines = []
-            for l in self.cart_lines:
-                if materialize:
-                    # Ensure quick/manual items are backed by a real product entry
-                    try:
-                        self._materialize_quick_line(l)
-                    except Exception as e:
-                        messagebox.showerror(
-                            "Error",
-                            f"Could not save quick item for checkout: {e}\n\n"
-                            "Tip: If you are in JOIN mode, make sure you are connected to the host."
-                        )
-                        return None
-                    if not l.get("product_id"):
-                        messagebox.showerror(
-                            "Error",
-                            "Could not save quick item for checkout (missing product id).\n"
-                            "Try removing the quick item and adding it again."
-                        )
-                        return None
-
-                # Add a clear sale label on the RECEIPT (without changing product catalog name)
-                nm = l.get("name")
-                try:
-                    if bool(l.get("sale_applied", False)) and float(l.get("sale_pct") or 0) > 0:
-                        nm = f"{nm} (SALE -{float(l.get('sale_pct') or 0):.0f}%)"
-                except Exception:
-                    pass
-                try:
-                    if bool(l.get("bundle_offer_applied", False)):
-                        oq = int(l.get("bundle_offer_qty") or 0)
-                        op = float(l.get("bundle_offer_price") or 0.0)
-                        if oq >= 2 and op > 0:
-                            nm = f"{nm} (OFFER {oq}/{money(op)})"
-                except Exception:
-                    pass
-
-                sale_lines.append({
-                    "product_id": l.get("product_id"),
-                    "barcode": str(l.get("barcode") or ""),
-                    "name": nm,
-                    "price": float(l.get("price") or 0),
-                    "original_price": float(l.get("original_price", l.get("price", 0)) or 0),
-                    "qty": int(l.get("qty") or 0),
-                    "discount_pct": float(l.get("discount_pct") or 0),
-                    "line_total": float(l.get("line_total") or 0),
-                    "is_quick": bool(l.get("is_quick", False)),
-                })
-
-            mode = "PCT"
-            try:
-                mode = str(self.order_disc_mode_var.get() if hasattr(self, "order_disc_mode_var") else "PCT").upper()
-            except Exception:
-                mode = "PCT"
-
-            pct = max(0.0, min(100.0, float(self.order_disc_var.get() or 0)))
-            amt = 0.0
-            try:
-                amt = float(self.order_disc_amt_var.get() if hasattr(self, "order_disc_amt_var") else 0.0) or 0.0
-            except Exception:
-                amt = 0.0
-            if amt < 0:
-                amt = 0.0
-
-            # Apply AFTER line discounts
-            base_totals = [float(x.get("line_total") or 0) for x in sale_lines]
-            base_sum = sum(base_totals)
-
-            apply_factor = None
-            if base_sum > 0:
-                if mode == "AMT":
-                    if amt > 0.0:
-                        if amt > base_sum:
-                            amt = base_sum
-                        apply_factor = (base_sum - amt) / base_sum
-                else:
-                    # default PCT
-                    if pct > 0.0:
-                        apply_factor = 1.0 - pct / 100.0
-
-            if apply_factor is not None:
-                target_total = whole_money_round_up(base_sum * apply_factor)
-                new_sum = 0.0
-                for i, ln in enumerate(sale_lines):
-                    if i == len(sale_lines) - 1:
-                        ln["line_total"] = round(max(0.0, target_total - new_sum), 2)
-                    else:
-                        ln["line_total"] = round(target_total * (base_totals[i] / base_sum), 2)
-                        new_sum += ln["line_total"]
-            return sale_lines
-
         def refresh_review():
             try:
                 self.review_tree.delete(*self.review_tree.get_children())
             except Exception:
                 pass
 
-            sale_lines = compute_sale_lines(materialize=False)
+            sale_lines = self._compute_sale_lines()
             if not sale_lines:
                 return
             total = 0.0
@@ -4969,13 +5401,21 @@ class CashierPage(tk.Frame):
                 tag = "odd" if idx % 2 else "even"
                 self.review_tree.insert("", tk.END, tags=(tag,), values=(
                     ln.get("name", ""),
-                    money(float(ln.get("price") or 0)),
+                    register_money(float(ln.get("price") or 0)),
                     int(ln.get("qty") or 0),
                     disc_text,
-                    money(float(ln.get("line_total") or 0)),
+                    register_money(float(ln.get("line_total") or 0)),
                 ))
 
-            self.review_total_var.set(f"Subtotal: {money(total)}")
+            self.review_total_var.set(f"Subtotal: {register_money(total)}")
+            if float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0) > 0.005:
+                self.review_total_var.set(
+                    f"Loyalty saved {register_money(self._checkout_loyalty_discount_amount)} · Total: {register_money(total)}"
+                )
+            elif float(getattr(self, "_checkout_points_discount_amount", 0.0) or 0.0) > 0.005:
+                self.review_total_var.set(
+                    f"Points reward saved {register_money(self._checkout_points_discount_amount)} · Total: {register_money(total)}"
+                )
 
             try:
                 self._sync_bon_credit_balance()
@@ -4987,10 +5427,10 @@ class CashierPage(tk.Frame):
             applied = min(credit, total)
             if applied > 0:
                 label = "Bon credit" if getattr(self, "exchange_bon_codes", []) else "Exchange credit"
-                self.review_credit_var.set(f"{label}: -{money(applied)}")
+                self.review_credit_var.set(f"{label}: -{register_money(applied)}")
             else:
                 self.review_credit_var.set("")
-            self.review_due_var.set(f"Amount due: {money(total - applied)}")
+            self.review_due_var.set(f"Amount due: {register_money(total - applied)}")
 
         def set_line_disc_selected():
             sel = self.review_tree.selection()
@@ -5026,11 +5466,8 @@ class CashierPage(tk.Frame):
             tk.Label(c.inner, text="Applies after line discounts.", font=UI.FONT_MD, bg=UI.CARD, fg="#334155").pack(
                 anchor="w", pady=(6, 12))
 
-            mode_var = tk.StringVar()
-            try:
-                mode_var.set(str(self.order_disc_mode_var.get() or "PCT").upper())
-            except Exception:
-                mode_var.set("PCT")
+            saved_mode, saved_value = self._order_discount or ("PCT", self._wheel_discount_pct)
+            mode_var = tk.StringVar(value=saved_mode)
 
             # Mode selector
             modes = tk.Frame(c.inner, bg=UI.CARD)
@@ -5049,59 +5486,31 @@ class CashierPage(tk.Frame):
             e.pack(anchor="w", pady=(0, 14))
 
             def _sync_entry():
-                m = str(mode_var.get() or "PCT").upper()
-                if m == "AMT":
-                    hint_var.set("Enter amount to remove from the total (example: 10.00)")
-                    try:
-                        e.delete(0, tk.END)
-                        e.insert(0, str(float(self.order_disc_amt_var.get() or 0)))
-                    except Exception:
-                        pass
-                else:
-                    hint_var.set("Enter percent off the total (0 to 100)")
-                    try:
-                        e.delete(0, tk.END)
-                        e.insert(0, str(float(self.order_disc_var.get() or 0)))
-                    except Exception:
-                        pass
-                try:
-                    e.focus()
-                    e.select_range(0, tk.END)
-                except Exception:
-                    pass
+                mode = mode_var.get()
+                hint_var.set("Enter amount to remove from the total" if mode == "AMT" else "Enter percent off the total (0 to 100)")
+                e.delete(0, tk.END)
+                e.insert(0, str(saved_value if mode == saved_mode else 0.0))
+                e.focus_set()
+                e.select_range(0, tk.END)
 
             def apply():
-                m = str(mode_var.get() or "PCT").upper()
+                mode = mode_var.get()
                 try:
-                    val = float(e.get().strip() or "0")
-                except Exception:
-                    messagebox.showerror("Invalid", "Discount must be a number.")
+                    value = sale_price(e.get().strip() or "0") if mode == "AMT" else float(e.get().strip() or "0")
+                    if not math.isfinite(value):
+                        raise ValueError()
+                except ValueError:
+                    messagebox.showerror("Invalid discount", "Enter a valid discount.", parent=win)
                     return
-
-                if m == "AMT":
-                    if val < 0:
-                        val = 0.0
-                    self.order_disc_mode_var.set("AMT")
-                    self.order_disc_amt_var.set(val)
-                    # Keep pct at 0 when using amount mode
-                    self.order_disc_var.set(0.0)
-                else:
-                    val = max(0.0, min(100.0, val))
-                    self.order_disc_mode_var.set("PCT")
-                    self.order_disc_var.set(val)
-                    # Keep amount at 0 when using percent mode
-                    self.order_disc_amt_var.set(0.0)
-
+                value = max(0.0, value)
+                self._order_discount = (mode, min(100.0, value) if mode == "PCT" else value)
+                self._save_cashier_recovery()
                 refresh_review()
                 win.destroy()
 
             def clear_all():
-                try:
-                    self.order_disc_var.set(0.0)
-                    self.order_disc_amt_var.set(0.0)
-                    self.order_disc_mode_var.set("PCT")
-                except Exception:
-                    pass
+                self._order_discount = ("PCT", 0.0)
+                self._save_cashier_recovery()
                 refresh_review()
                 win.destroy()
 
@@ -5113,12 +5522,6 @@ class CashierPage(tk.Frame):
             GhostButton(btns, "Cancel", win.destroy).pack(side="right")
             GhostButton(btns, "Clear", clear_all).pack(side="right", padx=(0, 10))
             PrimaryButton(btns, "Apply", apply).pack(side="right", padx=(0, 10))
-
-        def proceed():
-            sale_lines = compute_sale_lines(materialize=True)
-            if not sale_lines:
-                return
-            self._show_cash_panel(sale_lines)
 
         controls_left = tk.Frame(top_actions, bg=UI.CARD)
         controls_left.pack(side="left", fill="x", expand=True)
@@ -5150,13 +5553,13 @@ class CashierPage(tk.Frame):
 
         # Use the fixed bottom-right primary action button (same position always)
         try:
-            self._set_stage("review", "Proceed", proceed, enabled=True)
+            self._set_stage("review", "Continue to Payment", lambda: self.checkout(refresh_review), enabled=True)
         except Exception:
             pass
 
         refresh_review()
 
-    def _show_cash_panel(self, sale_lines):
+    def _show_cash_panel(self, sale_lines, checkout_request_id):
         try:
             if self.review_frame is not None:
                 self.review_frame.destroy()
@@ -5175,11 +5578,12 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
 
-        self.cash_frame = tk.Frame(self.right_stack, bg=UI.CARD)
+        self.cash_frame = VScrollableFrame(self.right_stack, bg=UI.CARD)
         self.cash_frame.pack(fill="both", expand=True)
+        payment = self.cash_frame.inner
 
         try:
-            self.right_title_lbl.configure(text="Checkout")
+            self.right_title_lbl.configure(text="Payment")
         except Exception:
             pass
 
@@ -5197,17 +5601,50 @@ class CashierPage(tk.Frame):
 
         payment_method_var = tk.StringVar(value=("EXCHANGE" if due <= 0.005 else "CASH"))
 
-        tk.Label(self.cash_frame, text=f"Subtotal: {money(total)}", font=("Segoe UI", 14, "bold"), bg=UI.CARD,
-                 fg=UI.TEXT).pack(anchor="w", pady=(8, 2))
+        actions = tk.Frame(payment, bg=UI.CARD)
+        actions.pack(fill="x", pady=(0, 8))
+        GhostButton(actions, "Back to Items", self._hide_right_panels).pack(side="left")
+        GhostButton(actions, "Customer & Discounts", self._show_review_panel).pack(side="left", padx=(8, 0))
+
+        loyalty_amount = float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0)
+        active_loyalty = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
+        if loyalty_amount > 0.005:
+            tk.Label(
+                self.cash_frame,
+                text=f"Loyalty discount ({float(row_get(active_loyalty, 'discount_pct', 0) or 0):g}%): -{register_money(loyalty_amount)}",
+                font=UI.FONT_MD, bg=UI.CARD, fg=UI.SUCCESS,
+            ).pack(anchor="w", pady=(0, 2))
+        points_amount = float(getattr(self, "_checkout_points_discount_amount", 0.0) or 0.0)
+        if points_amount > 0.005:
+            point_program = ((getattr(self, "checkout_loyalty", None) or {}).get("program") or {})
+            tk.Label(
+                self.cash_frame,
+                text=f"Points reward ({float(row_get(point_program, 'points_reward_value', 0) or 0):g}%): -{register_money(points_amount)}",
+                font=UI.FONT_MD, bg=UI.CARD, fg=UI.SUCCESS,
+            ).pack(anchor="w", pady=(0, 2))
         if applied_credit > 0:
             credit_label = "Bon credit" if getattr(self, "exchange_bon_codes", []) else "Exchange credit"
-            tk.Label(self.cash_frame, text=f"{credit_label}: -{money(applied_credit)}", font=UI.FONT_MD, bg=UI.CARD,
+            tk.Label(payment, text=f"{credit_label}: -{register_money(applied_credit)}", font=UI.FONT_MD, bg=UI.CARD,
                      fg=UI.MUTED).pack(anchor="w", pady=(0, 2))
-        tk.Label(self.cash_frame, text=f"Amount due: {money(due)}", font=("Segoe UI", 20, "bold"), bg=UI.CARD,
+        tk.Label(payment, text=f"Amount due: {register_money(due)}", font=("Segoe UI", 20, "bold"), bg=UI.CARD,
                  fg=UI.TEXT).pack(anchor="w", pady=(0, 12))
 
-        tk.Label(self.cash_frame, text="Payment method", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT_SOFT).pack(anchor="w", pady=(0, 4))
-        method_row = tk.Frame(self.cash_frame, bg=UI.CARD)
+        payment_form = tk.Frame(payment, bg=UI.CARD)
+        payment_form.pack(fill="x")
+        payment_form.columnconfigure(0, weight=1)
+        method_box = tk.Frame(payment_form, bg=UI.CARD)
+        method_box.grid(row=0, column=0, sticky="new")
+        payment_fields = tk.Frame(payment_form, bg=UI.CARD)
+        payment_fields.grid(row=1, column=0, sticky="new")
+
+        def layout_payment_form(event):
+            wide = event.width >= 540
+            payment_form.columnconfigure(1, weight=int(wide))
+            payment_fields.grid_configure(row=0 if wide else 1, column=1 if wide else 0, padx=(12 if wide else 0, 0))
+
+        payment_form.bind("<Configure>", layout_payment_form)
+        tk.Label(method_box, text="Payment method", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT_SOFT).pack(anchor="w", pady=(0, 4))
+        method_row = tk.Frame(method_box, bg=UI.CARD)
         method_row.pack(anchor="w", fill="x", pady=(0, 10))
         payment_methods = [
             ("Cash", "CASH"),
@@ -5215,9 +5652,11 @@ class CashierPage(tk.Frame):
             ("Credit Card", "CREDIT_CARD"),
             ("Cash + Whish", "CASH_WHISH"),
             ("Cash + Card", "CASH_CARD"),
+            ("Partial payment", "PARTIAL"),
         ]
-        for idx, (label, value) in enumerate(payment_methods):
-            tk.Radiobutton(
+        method_buttons = []
+        for label, value in payment_methods:
+            button = tk.Radiobutton(
                 method_row,
                 text=label,
                 variable=payment_method_var,
@@ -5226,30 +5665,48 @@ class CashierPage(tk.Frame):
                 fg=UI.TEXT,
                 selectcolor=UI.CARD,
                 activebackground=UI.CARD,
-                command=lambda: _update_payment_method_state(),
-            ).grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 14), pady=(0, 4))
+            )
+            method_buttons.append(button)
 
-        cash_lbl = tk.Label(self.cash_frame, text="Cash received", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT_SOFT)
+        def layout_methods(_event=None):
+            wide_width = sum(max(button.winfo_reqwidth() for button in method_buttons[col::3]) + 8 for col in range(3))
+            columns = 3 if method_row.winfo_width() >= wide_width else 2
+            for index, button in enumerate(method_buttons):
+                button.grid(row=index // columns, column=index % columns, sticky="w", padx=(0, 8), pady=(0, 4))
+
+        method_row.bind("<Configure>", layout_methods)
+        layout_methods()
+
+        partial_tender = tk.StringVar(value="Cash")
+        tender_choices = {"Cash": "CASH", "Whish": "WHISH", "Card": "CREDIT_CARD"}
+        partial_row = tk.Frame(payment_fields, bg=UI.CARD)
+        ttk.Combobox(partial_row, textvariable=partial_tender, values=list(tender_choices),
+                     width=12, state="readonly").pack(side="left")
+        tk.Label(partial_row, text="First payment method", bg=UI.CARD).pack(side="left", padx=8)
+
+        cash_lbl = tk.Label(payment_fields, text="Cash received", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT_SOFT)
         cash_lbl.pack(anchor="w")
-        cash_e = tk.Entry(self.cash_frame, font=("Segoe UI", 16), width=14)
+        cash_input = tk.Frame(payment_fields, bg=UI.CARD)
+        cash_input.pack(fill="x", pady=(6, 10))
+        cash_e = tk.Entry(cash_input, font=("Segoe UI", 16), width=12)
         UI.style_entry(cash_e, bg=UI.SURFACE)
-        cash_e.pack(anchor="w", pady=(6, 10), ipady=6)
+        cash_e.pack(side="left", ipady=6)
         try:
-            cash_e.insert(0, f"{due:.2f}")
+            cash_e.insert(0, register_money(due).lstrip("$"))
             cash_e.select_range(0, tk.END)
         except Exception:
             pass
         cash_e.focus()
 
-        change_var = tk.StringVar(value="Change: $0.00")
-        tk.Label(self.cash_frame, textvariable=change_var, font=("Segoe UI", 14, "bold"), bg=UI.CARD,
+        change_var = tk.StringVar(value="Change: $0")
+        tk.Label(payment_fields, textvariable=change_var, font=("Segoe UI", 14, "bold"), bg=UI.CARD,
                  fg=UI.SUCCESS).pack(anchor="w", pady=(4, 6))
 
         split_balance_var = tk.StringVar(value="")
-        tk.Label(self.cash_frame, textvariable=split_balance_var, font=UI.FONT_MD, bg=UI.CARD,
+        tk.Label(payment_fields, textvariable=split_balance_var, font=UI.FONT_MD, bg=UI.CARD,
                  fg=UI.TEXT_SOFT).pack(anchor="w", pady=(0, 4))
 
-        status_label = tk.Label(self.cash_frame, text="", font=UI.FONT_SM, bg=UI.CARD, fg=UI.PRIMARY)
+        status_label = tk.Label(payment, text="", font=UI.FONT_SM, bg=UI.CARD, fg=UI.PRIMARY)
         status_label.pack(anchor="w", pady=(6, 0))
 
         def _entry_amount():
@@ -5262,15 +5719,35 @@ class CashierPage(tk.Frame):
             try:
                 cash_e.configure(state="normal")
                 cash_e.delete(0, tk.END)
-                cash_e.insert(0, f"{float(value or 0.0):.2f}")
+                cash_e.insert(0, register_money(value).lstrip("$"))
             except Exception:
                 pass
+
+        def set_exact_cash():
+            _set_entry_amount(due)
+            calc_change()
+            cash_e.focus_set()
+            cash_e.select_range(0, tk.END)
+
+        exact_cash = GhostButton(cash_input, "Exact Cash", set_exact_cash)
 
         def _split_label(pm: str) -> str:
             return "Whish" if pm == "CASH_WHISH" else "Credit Card"
 
         def _update_payment_method_state():
             pm = str(payment_method_var.get() or "CASH").upper()
+            partial_row.pack_forget()
+            exact_cash.pack_forget()
+            if pm == "PARTIAL" and due > 0.005:
+                partial_row.pack(anchor="w", before=cash_lbl, pady=(0, 8))
+                cash_lbl.configure(text="Pay today")
+                if _entry_amount() >= due - 0.005:
+                    _set_entry_amount(0)
+                cash_e.configure(state="normal")
+                cash_e.focus_set()
+                cash_e.select_range(0, tk.END)
+                calc_change()
+                return
             if due <= 0.005:
                 try:
                     _set_entry_amount(0.0)
@@ -5279,15 +5756,18 @@ class CashierPage(tk.Frame):
                 except Exception:
                     pass
                 split_balance_var.set("")
-                change_var.set("Change: $0.00")
+                change_var.set("Change: $0")
                 return
             if pm == "CASH":
                 try:
                     cash_e.configure(state="normal")
                     cash_lbl.configure(text="Cash received")
+                    exact_cash.pack(side="left", padx=(8, 0))
                 except Exception:
                     pass
                 split_balance_var.set("")
+                cash_e.focus_set()
+                cash_e.select_range(0, tk.END)
                 calc_change()
                 return
             if pm in ("CASH_WHISH", "CASH_CARD"):
@@ -5297,7 +5777,7 @@ class CashierPage(tk.Frame):
                     current = _entry_amount()
                     if current >= due - 0.005:
                         cash_e.delete(0, tk.END)
-                        cash_e.insert(0, "0.00")
+                        cash_e.insert(0, "0")
                     cash_e.focus_set()
                     cash_e.select_range(0, tk.END)
                 except Exception:
@@ -5307,39 +5787,53 @@ class CashierPage(tk.Frame):
             try:
                 cash_e.configure(state="normal")
                 cash_e.delete(0, tk.END)
-                cash_e.insert(0, f"{due:.2f}")
+                cash_e.insert(0, register_money(due).lstrip("$"))
                 cash_e.configure(state="disabled")
                 cash_lbl.configure(text=f"{'Whish' if pm == 'WHISH' else 'Credit Card'} amount")
             except Exception:
                 pass
             split_balance_var.set("")
-            change_var.set("Change: $0.00")
+            change_var.set("Change: $0")
 
         def calc_change(*_):
             pm = str(payment_method_var.get() or "CASH").upper()
+            if pm == "PARTIAL":
+                remaining = max(0.0, due - _entry_amount())
+                split_balance_var.set("")
+                change_var.set(f"Remaining balance: {register_money(remaining)}")
+                return
             if pm in ("CASH_WHISH", "CASH_CARD"):
                 cash_part = max(0.0, _entry_amount())
                 balance = max(0.0, due - cash_part)
-                split_balance_var.set(f"{_split_label(pm)} portion: {money(balance)}")
-                change_var.set("Change: $0.00")
+                split_balance_var.set(f"{_split_label(pm)} portion: {register_money(balance)}")
+                change_var.set("Change: $0")
                 return
             if pm != "CASH":
                 split_balance_var.set("")
-                change_var.set("Change: $0.00")
+                change_var.set("Change: $0")
                 return
             try:
                 cash = float(cash_e.get().strip() or "0")
             except Exception:
                 cash = 0.0
             split_balance_var.set("")
-            change_var.set(f"Change: {money(max(0.0, cash - due))}")
+            change_var.set(f"Change: {register_money(max(0.0, cash - due))}")
 
         cash_e.bind("<KeyRelease>", calc_change)
         payment_method_var.trace_add("write", lambda *_: _update_payment_method_state())
         calc_change()
         _update_payment_method_state()
 
+        checkout_started_at = datetime.now()
+        reviewed_cart = copy.deepcopy(self.cart_lines)
+
         def complete():
+            if self._processing_sale:
+                return
+            if self.cart_lines != reviewed_cart or abs(self.exchange_credit - credit) > 0.005:
+                messagebox.showinfo("Cart changed", "Review the updated sale before taking payment.", parent=self)
+                self._show_review_panel()
+                return
             if not self._connected and connection_role() == "JOIN":
                 try:
                     messagebox.showwarning("Disconnected", "Connection to host lost")
@@ -5351,7 +5845,25 @@ class CashierPage(tk.Frame):
             cash_paid_amount = 0.0
             whish_paid_amount = 0.0
             card_paid_amount = 0.0
-            if due <= 0.005:
+            partial_payment = None
+            if due > 0.005 and chosen_ui_pm == "PARTIAL":
+                try:
+                    paid = money_amount(cash_e.get().strip())
+                    if not 0 < paid < money_amount(due):
+                        raise ValueError()
+                except ValueError:
+                    messagebox.showerror("Partial payment", "Enter a first payment between zero and the full amount due.", parent=self)
+                    return
+                customer = self.checkout_customer or {}
+                if not customer.get("name") or not customer.get("phone_e164"):
+                    if self._capture_checkout_customer(allow_skip=False) != "saved":
+                        return
+                    if (self.checkout_loyalty or {}).get("benefit"):
+                        self._show_review_panel()
+                        messagebox.showinfo("Customer added", "Review the customer's discount before recording the first payment.", parent=self)
+                        return
+                partial_payment = {"amount": paid, "method": tender_choices[partial_tender.get()]}
+            elif due <= 0.005:
                 chosen_pm = "EXCHANGE"
             elif chosen_ui_pm == "CASH":
                 try:
@@ -5407,29 +5919,8 @@ class CashierPage(tk.Frame):
             status_label.config(text="Processing sale...")
             self.update()
 
-            stock_committed = []
             sale_saved = False
-
-            def rollback_stock():
-                for product_id, qty in reversed(stock_committed):
-                    try:
-                        adjust_stock(product_id, qty, reason="Sale checkout rolled back", movement_type="SALE_ROLLBACK")
-                    except Exception:
-                        pass
-                stock_committed.clear()
-
             try:
-                for l in sale_lines:
-                    pid = l.get("product_id")
-                    qty = int(l.get("qty") or 0)
-                    if pid and qty and not l.get('is_quick'):
-                        if not adjust_stock(pid, -qty, reason="Sale completed", movement_type="SALE"):
-                            raise RuntimeError(
-                                f"Could not update stock for {l.get('name') or 'an item'}. "
-                                "Refresh products and try again."
-                            )
-                        stock_committed.append((pid, qty))
-
                 # If exchange credit covers the entire amount due, record this as an EXCHANGE sale
                 # (so it still counts as a real sale, but doesn't inflate cash-in-drawer totals).
                 pm = chosen_pm
@@ -5493,11 +5984,36 @@ class CashierPage(tk.Frame):
                     notes = ";".join([p for p in notes_parts if p])
                 except Exception:
                     notes = ""
+                try:
+                    notes = append_return_policy_snapshot(
+                        notes,
+                        get_return_exchange_days(),
+                        sold_at=checkout_started_at,
+                    )
+                except Exception:
+                    # A policy lookup failure must not lose an otherwise valid sale.
+                    notes = append_return_policy_snapshot(notes, 0, sold_at=checkout_started_at)
 
 
                 try:
-                    sale_id = create_sale(sale_lines, payment_method=pm, customer_name="",
-                                          order_discount_total=odt, notes=notes)
+                    customer = getattr(self, "checkout_customer", None) or {}
+                    benefit = ((getattr(self, "checkout_loyalty", None) or {}).get("benefit") or {})
+                    sale_id = create_sale(
+                        sale_lines,
+                        payment_method=pm,
+                        customer_name=str(row_get(customer, "name", "") or ""),
+                        order_discount_total=odt,
+                        notes=notes,
+                        customer_id=row_get(customer, "id", None),
+                        customer_phone=str(row_get(customer, "phone_e164", "") or ""),
+                        loyalty_benefit_id=row_get(benefit, "id", None),
+                        loyalty_discount_pct=float(row_get(benefit, "discount_pct", 0) or 0.0),
+                        loyalty_discount_amount=float(getattr(self, "_checkout_loyalty_discount_amount", 0.0) or 0.0),
+                        loyalty_points_redeemed=int(getattr(self, "_checkout_points_redeemed", 0) or 0),
+                        loyalty_points_discount_amount=float(getattr(self, "_checkout_points_discount_amount", 0.0) or 0.0),
+                        request_id=checkout_request_id,
+                        partial_payment=partial_payment,
+                    )
                     sale_saved = True
                 except KeyError as e:
                     raise RuntimeError(
@@ -5522,29 +6038,21 @@ class CashierPage(tk.Frame):
                 self.update()
 
                 printed_normal = False
-                printed_gift = False
                 if sale is not None:
                     try:
                         printed_normal = bool(print_configured_receipt(get_store_name(), sale, items))
                     except Exception:
                         printed_normal = False
 
-                # If Gift receipt checkbox is ON, print the gift copy too
-                user_cancelled_gift = False
+                # The gift selection can contain one combined receipt or a batch of individual receipts.
                 if sale is not None and bool(getattr(self, "gift_var", None).get() if getattr(self, "gift_var",
                                                                                               None) is not None else False):
                     try:
-                        gift_items = self._select_gift_items(items)
-                        if gift_items is not None:
-                            if len(gift_items) > 0:
-                                printed_gift = bool(print_configured_gift_receipt(get_store_name(), sale, gift_items))
-                            else:
-                                printed_gift = True
-                        else:
-                            user_cancelled_gift = True
-                            printed_gift = True
-                    except Exception:
-                        printed_gift = False
+                        gift_receipts = self._select_gift_receipts(items)
+                        if gift_receipts:
+                            self._print_gift_receipts(sale, gift_receipts)
+                    except Exception as exc:
+                        messagebox.showwarning("Gift receipt", f"Sale saved. Use Reprint to prepare the gift receipts.\n{exc}", parent=self)
 
                 # Do not open the PDF viewer as a print fallback; report the print failure clearly.
                 if sale is not None and not printed_normal:
@@ -5554,20 +6062,24 @@ class CashierPage(tk.Frame):
                         "Check Settings > Receipt Printer and use Test Print."
                     )
 
-                if sale is not None and (bool(getattr(self, "gift_var", None).get() if getattr(self, "gift_var",
-                                                                                               None) is not None else False)) and (
-                not printed_gift) and not user_cancelled_gift:
-                    messagebox.showwarning(
-                        "Gift print failed",
-                        "The gift receipt was not sent to the printer.\n\n"
-                        "Check Settings > Receipt Printer and use Test Print."
-                    )
                 self.cart_lines = []
                 self._undo_stack.clear()
                 self._wheel_prize_claimed = False
                 self._wheel_discount_pct = 0.0
+                self._order_discount = None
                 self._wheel_receipt_label = ""
-                remaining_credit = round(max(0.0, credit - applied_credit), 2)
+                self.checkout_customer = None
+                self.checkout_loyalty = None
+                self._customer_skipped = False
+                self._checkout_loyalty_discount_amount = 0.0
+                self._checkout_use_points = False
+                self._checkout_points_redeemed = 0
+                self._checkout_points_discount_amount = 0.0
+                remaining_credit = _register_credit_after_sale(
+                    credit,
+                    applied_credit,
+                    getattr(self, "exchange_bon_codes", []),
+                )
                 self.set_exchange_credit_balance(remaining_credit)
                 try:
                     self._sync_bon_credit_balance()
@@ -5580,15 +6092,26 @@ class CashierPage(tk.Frame):
 
             except Exception as e:
                 if not sale_saved:
-                    rollback_stock()
                     messagebox.showerror("Error", f"Could not complete sale: {e}")
                 else:
                     self.cart_lines = []
                     self._undo_stack.clear()
                     self._wheel_prize_claimed = False
                     self._wheel_discount_pct = 0.0
+                    self._order_discount = None
                     self._wheel_receipt_label = ""
-                    remaining_credit = round(max(0.0, credit - applied_credit), 2)
+                    self.checkout_customer = None
+                    self.checkout_loyalty = None
+                    self._customer_skipped = False
+                    self._checkout_loyalty_discount_amount = 0.0
+                    self._checkout_use_points = False
+                    self._checkout_points_redeemed = 0
+                    self._checkout_points_discount_amount = 0.0
+                    remaining_credit = _register_credit_after_sale(
+                        credit,
+                        applied_credit,
+                        getattr(self, "exchange_bon_codes", []),
+                    )
                     self.set_exchange_credit_balance(remaining_credit)
                     try:
                         self._sync_bon_credit_balance()
@@ -5604,13 +6127,6 @@ class CashierPage(tk.Frame):
                 self._apply_primary_state()
                 status_label.config(text="")
 
-        # Bottom row inside the cash panel: keep Back here, but use the FIXED primary action button for completing the sale
-        bottom = tk.Frame(self.cash_frame, bg=UI.CARD)
-        bottom.pack(side="bottom", fill="x", pady=(6, 0))
-
-        GhostButton(bottom, "Back", self._show_review_panel).pack(side="left")
-
-        # Fixed bottom-right primary action (same position as Checkout/Proceed)
         try:
             can_complete = True
             if connection_role() == "JOIN" and not self._connected:
@@ -5619,20 +6135,28 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
 
-        cash_e.bind("<Return>", lambda e: complete())
+        def complete_from_entry(_event):
+            self.invoke_primary_action()
+            return "break"
 
-    def _select_gift_items(self, items):
-        """Prompt user with a dialog to select which items and what quantities to include in the gift receipt.
-        
-        Returns:
-            list[dict]: A list of items to include in the gift receipt (cloned with updated qty),
-                        or None if the user cancelled the dialog.
-        """
-        top = self.winfo_toplevel()
+        cash_e.bind("<Return>", complete_from_entry)
+        cash_e.bind("<KP_Enter>", complete_from_entry)
+
+    def _select_gift_receipts(self, items, *, parent=None):
+        """Return a list of gift receipt item lists, or None when cancelled."""
+        items = [dict(item) for item in items if int(row_get(item, "qty", 0) or 0) > 0]
+        if not items:
+            messagebox.showinfo("Gift receipts", "This sale has no items to print.", parent=self)
+            return None
+        top = parent or self.winfo_toplevel()
+        previous_grab = top.grab_current()
         win = tk.Toplevel(top)
-        win.title("Select Gift Items")
-        win.geometry("500x480")
-        win.minsize(440, 380)
+        win.title("Gift Receipts")
+        width, height = 620, 520
+        x = max(0, (win.winfo_screenwidth() - width) // 2)
+        y = max(0, (win.winfo_screenheight() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.minsize(540, 420)
         win.configure(bg=UI.CONTENT_BG)
         win.transient(top)
         win.grab_set()
@@ -5642,7 +6166,7 @@ class CashierPage(tk.Frame):
 
         tk.Label(
             box.inner,
-            text="Select Gift Items",
+            text="Gift Receipts",
             font=UI.FONT_LG,
             bg=UI.CARD,
             fg=UI.TEXT
@@ -5650,17 +6174,33 @@ class CashierPage(tk.Frame):
 
         tk.Label(
             box.inner,
-            text="Uncheck items to exclude them, or adjust their quantities for the gift receipt.",
+            text="Choose the gift items and quantities. Print one receipt per product, one per unit, or combine them.",
             font=UI.FONT_MD,
             bg=UI.CARD,
-            fg="#475569"
+            fg="#475569",
+            wraplength=540,
+            justify="left",
         ).pack(anchor="w", pady=(4, 10))
+
+        tools_row = tk.Frame(box.inner, bg=UI.CARD)
+        tools_row.pack(fill="x", pady=(0, 4))
+        item_rows = []
+        count_text = tk.StringVar()
+
+        def set_all(value):
+            for row in item_rows:
+                row["var_checked"].set(value)
+                if row["spin_widget"] is not None:
+                    row["spin_widget"].configure(state="normal" if value else "disabled")
+
+        GhostButton(tools_row, "Select All", lambda: set_all(True)).pack(side="left", padx=(0, 6))
+        GhostButton(tools_row, "Clear All", lambda: set_all(False)).pack(side="left")
+        tk.Label(tools_row, textvariable=count_text, font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED).pack(side="right")
 
         # Scrollable container for the items list
         scroll = VScrollableFrame(box.inner, bg=UI.CARD)
         scroll.pack(fill="both", expand=True, pady=(0, 10))
 
-        item_rows = []
         for it in items:
             row = tk.Frame(scroll.inner, bg=UI.CARD)
             row.pack(fill="x", pady=4)
@@ -5669,7 +6209,7 @@ class CashierPage(tk.Frame):
             var_checked = tk.BooleanVar(value=True)
             chk = tk.Checkbutton(
                 row,
-                text=str(it.get("name") or ""),
+                text=gift_receipt_item_name(it.get("name")),
                 variable=var_checked,
                 bg=UI.CARD,
                 fg=UI.TEXT,
@@ -5685,11 +6225,11 @@ class CashierPage(tk.Frame):
             var_spin = None
             spin = None
             if qty_val > 1:
-                var_spin = tk.IntVar(value=qty_val)
+                var_spin = tk.StringVar(value=str(qty_val))
                 qty_f = tk.Frame(row, bg=UI.CARD)
                 qty_f.pack(side="right")
                 
-                tk.Label(qty_f, text="Gift Qty:", bg=UI.CARD, fg=UI.TEXT_SOFT, font=UI.FONT_SM).pack(side="left", padx=(5, 2))
+                tk.Label(qty_f, text=f"Gift qty (of {qty_val}):", bg=UI.CARD, fg=UI.TEXT_SOFT, font=UI.FONT_SM).pack(side="left", padx=(5, 2))
                 spin = tk.Spinbox(
                     qty_f,
                     from_=1,
@@ -5713,26 +6253,53 @@ class CashierPage(tk.Frame):
                 "spin_widget": spin
             })
 
+        def update_count(*_args):
+            try:
+                checked = [row for row in item_rows if row["var_checked"].get()]
+                count = sum(stock_quantity(row["var_spin"].get()) if row["var_spin"] is not None else 1 for row in checked)
+                count_text.set(f"{len(checked)} product(s) · {count} unit(s)")
+            except (tk.TclError, ValueError):
+                count_text.set("Check gift quantities")
+
+        for row in item_rows:
+            row["var_checked"].trace_add("write", update_count)
+            if row["var_spin"] is not None:
+                row["var_spin"].trace_add("write", update_count)
+        update_count()
+
         # Bottom buttons
         btns = tk.Frame(box.inner, bg=UI.CARD)
         btns.pack(fill="x", pady=(10, 0))
 
-        result = {"cancelled": True, "selected_items": []}
+        result = None
 
-        def _print_gift():
-            result["cancelled"] = False
+        def _print_gift(mode):
+            nonlocal result
+            chosen_items = []
             for r in item_rows:
                 if r["var_checked"].get():
                     it_copy = dict(r["item_data"])
+                    it_copy["name"] = gift_receipt_item_name(it_copy.get("name"))
                     if r["var_spin"] is not None:
+                        max_qty = int(r["item_data"].get("qty", 1))
                         try:
-                            chosen_qty = int(r["var_spin"].get())
-                            max_qty = int(r["item_data"].get("qty", 1))
-                            chosen_qty = max(1, min(max_qty, chosen_qty))
+                            chosen_qty = stock_quantity(r["var_spin"].get())
+                            if not 1 <= chosen_qty <= max_qty:
+                                raise ValueError()
                             it_copy["qty"] = chosen_qty
                         except Exception:
-                            pass
-                    result["selected_items"].append(it_copy)
+                            messagebox.showerror("Gift quantity", f"Enter a whole quantity between 1 and {max_qty} for {it_copy['name']}.", parent=win)
+                            return
+                    chosen_items.append(it_copy)
+            if not chosen_items:
+                messagebox.showinfo("Gift receipts", "Select at least one gift item.", parent=win)
+                return
+            if mode == "unit":
+                result = [[{**item, "qty": 1}] for item in chosen_items for _ in range(int(item["qty"]))]
+            elif mode == "product":
+                result = [[item] for item in chosen_items]
+            else:
+                result = [chosen_items]
             win.grab_release()
             win.destroy()
 
@@ -5740,15 +6307,37 @@ class CashierPage(tk.Frame):
             win.grab_release()
             win.destroy()
 
-        PrimaryButton(btns, "Print Gift Receipt", _print_gift).pack(side="left")
+        PrimaryButton(btns, "Print Separately", lambda: _print_gift("product")).pack(side="left")
+        GhostButton(btns, "One per Unit", lambda: _print_gift("unit")).pack(side="left", padx=(8, 0))
+        GhostButton(btns, "Print Together", lambda: _print_gift("together")).pack(side="left", padx=(8, 0))
         GhostButton(btns, "Cancel", _cancel).pack(side="right")
 
         win.protocol("WM_DELETE_WINDOW", _cancel)
         win.wait_window(win)
+        if previous_grab is not None and previous_grab.winfo_exists():
+            previous_grab.grab_set()
 
-        if result["cancelled"]:
-            return None
-        return result["selected_items"]
+        return result
+
+    def _print_gift_receipts(self, sale, batches, *, parent=None):
+        """Send each selected gift copy as a separate printer job."""
+        sent = 0
+        shop_name = None
+        for items in batches:
+            try:
+                if shop_name is None:
+                    shop_name = get_store_name()
+                if not print_configured_gift_receipt(shop_name, sale, items):
+                    break
+            except Exception:
+                break
+            sent += 1
+        if sent != len(batches):
+            messagebox.showwarning("Gift receipts", f"Sent {sent} of {len(batches)} gift receipts. "
+                                   "Check Settings > Receipt Printer, then use Reprint for the remaining items.",
+                                   parent=parent or self)
+            return False
+        return True
 
     def open_reprint_popup(self):
         """Receipt reprint: Sale ID, receipt barcode scan, or paste."""
@@ -5844,19 +6433,9 @@ class CashierPage(tk.Frame):
             if not sale:
                 messagebox.showerror("Not found", "Sale not found.", parent=win)
                 return
-            selected = self._select_gift_items(items)
-            if selected is None:
-                return
-            if not selected:
-                messagebox.showinfo("Gift receipt", "Select at least one item.", parent=win)
-                return
-            if not print_configured_gift_receipt(get_store_name(), sale, selected):
-                messagebox.showwarning(
-                    "Print", "Gift receipt was not sent. Check Settings > Receipt Printer and use Test Print.",
-                    parent=win,
-                )
-                return
-            _close()
+            batches = self._select_gift_receipts(items, parent=win)
+            if batches and self._print_gift_receipts(sale, batches, parent=win):
+                _close()
 
         PrimaryButton(btns, "Reprint", _do_reprint).pack(side="left")
         GhostButton(btns, "Gift Receipt", _do_gift_reprint).pack(side="left", padx=(8, 0))
@@ -5900,8 +6479,27 @@ class CashierPage(tk.Frame):
         except Exception:
             pass
 
-    def checkout(self):
-        self._show_review_panel()
+    def checkout(self, refresh_review=None):
+        if not self.cart_lines or self._processing_sale or self._partial_payments_visible():
+            return
+        previous_totals = [line["line_total"] for line in self.cart_lines]
+        self.refresh_cart()
+        if not self._offers_ready:
+            messagebox.showwarning("Checkout", "Prices and offers could not be refreshed. Try checkout again when connected.", parent=self)
+            return
+        if refresh_review and previous_totals != [line["line_total"] for line in self.cart_lines]:
+            refresh_review()
+            messagebox.showinfo("Prices updated", "Review the updated prices before proceeding.", parent=self)
+            return
+        sale_lines = self._compute_sale_lines()
+        request_id = uuid.uuid4().hex
+        try:
+            extended = any(line.get("catalog_group") or not line.get("product_id") for line in sale_lines)
+            check_register_checkout(request_id, extended=extended)
+        except RuntimeError as exc:
+            messagebox.showerror("Checkout", str(exc), parent=self)
+            return
+        self._show_cash_panel(sale_lines, request_id)
 
     def set_connection_state(self, connected: bool):
         """Called by main app when JOIN connection changes."""
@@ -5924,7 +6522,10 @@ class CashierPage(tk.Frame):
 
     def _set_stage(self, stage: str, label: str, cmd, enabled: bool = True):
         """Update the fixed bottom-right primary action button."""
+        stage_changed = self._stage != stage
         self._stage = stage
+        if stage_changed:
+            self.after_idle(self._relayout_register)
         self._primary_label = label
         self._primary_cmd = cmd
         self._primary_enabled_requested = bool(enabled)
@@ -5953,7 +6554,7 @@ class CashierPage(tk.Frame):
                 pass
             return
 
-        enabled = bool(getattr(self, "_primary_enabled_requested", True))
+        enabled = self._primary_enabled_requested and not self._partial_payments_visible()
         label = getattr(self, "_primary_label", "Checkout")
 
         # If cart is empty, don't allow checkout/proceed/complete.
@@ -6342,7 +6943,7 @@ class InventoryToolsPage(tk.Frame):
         suggested=int(row.get("clearance_discount",0) or 0)
         for pct in sorted({10,20,30,suggested}):
             if pct<=0: continue
-            sale=round(price*(1-pct/100.0),2); unit_profit=round(sale-cost,2); safe=(cost<=0 or sale>=cost)
+            sale=whole_money_round_up(price*(1-pct/100.0)); unit_profit=round(sale-cost,2); safe=(cost<=0 or sale>=cost)
             tree.insert("",tk.END,values=(f"{pct}%" + (" recommended" if pct==suggested else ""),money(sale),money(unit_profit),money(sale*stock),money(unit_profit*stock),"Above cost" if safe else "Below cost"))
         tree.pack(fill="both",expand=True,pady=(12,0)); GhostButton(card.inner,"Close",win.destroy).pack(anchor="e",pady=(10,0))
 
@@ -6483,6 +7084,385 @@ class InventoryToolsPage(tk.Frame):
         GhostButton(buttons,"Close",win.destroy).pack(side="right")
 
 
+def open_quick_items_manager(parent, on_use=None, on_catalog_changed=None):
+    """Open a focused manager for manual/quick catalog items.
+
+    Quick items stay out of the main product catalog to keep that screen clean,
+    but they are real receipt-linked product rows and need full lifecycle access.
+    """
+    win = tk.Toplevel(parent)
+    win.title("Quick Items")
+    win.geometry("980x620")
+    win.minsize(760, 500)
+    win.configure(bg=UI.CONTENT_BG)
+    try:
+        win.transient(parent.winfo_toplevel())
+    except Exception:
+        pass
+
+    shell = Card(win, padx=18, pady=18)
+    shell.pack(fill="both", expand=True, padx=14, pady=14)
+    HeaderBar(
+        shell.inner,
+        "Quick Items",
+        "Edit manual items, restore archived barcodes, or move an item into the main product catalog.",
+    ).pack(fill="x")
+
+    controls = tk.Frame(shell.inner, bg=UI.CARD)
+    controls.pack(fill="x", pady=(14, 10))
+    search_var = tk.StringVar(value="")
+    include_archived_var = tk.BooleanVar(value=True)
+    tk.Label(controls, text="Search", bg=UI.CARD, fg=UI.TEXT).pack(side="left")
+    search_entry = tk.Entry(controls, textvariable=search_var, font=UI.FONT_MD, width=30, bd=1, relief="solid")
+    search_entry.pack(side="left", fill="x", expand=True, padx=(8, 12), ipady=4)
+    tk.Checkbutton(
+        controls,
+        text="Show archived",
+        variable=include_archived_var,
+        bg=UI.CARD,
+        fg=UI.TEXT,
+        activebackground=UI.CARD,
+    ).pack(side="left")
+
+    footer = tk.Frame(shell.inner, bg=UI.CARD)
+    footer.pack(side="bottom", fill="x", pady=(8, 0))
+    summary_var = tk.StringVar(value="")
+    tk.Label(footer, textvariable=summary_var, bg=UI.CARD, fg=UI.MUTED).pack(anchor="w")
+    action_top = tk.Frame(footer, bg=UI.CARD)
+    action_top.pack(fill="x", pady=(8, 0))
+    action_bottom = tk.Frame(footer, bg=UI.CARD)
+    action_bottom.pack(fill="x", pady=(8, 0))
+
+    cols = ("status", "name", "price", "barcode", "id")
+    tree = ttk.Treeview(shell.inner, columns=cols, show="headings", height=17, selectmode="browse")
+    for col, title, width, anchor in (
+        ("status", "Status", 90, "center"),
+        ("name", "Item", 310, "w"),
+        ("price", "Price", 95, "e"),
+        ("barcode", "Barcode", 180, "w"),
+        ("id", "Item #", 70, "center"),
+    ):
+        tree.heading(col, text=title)
+        tree.column(col, width=width, anchor=anchor)
+    tree.tag_configure("active", background="#ecfdf5", foreground="#166534")
+    tree.tag_configure("archived", background="#f8fafc", foreground="#64748b")
+    tree.pack(fill="both", expand=True)
+
+    rows_by_id = {}
+
+    def selected_row(show_message=True):
+        selected = tree.selection()
+        if not selected:
+            if show_message:
+                messagebox.showinfo("Quick Items", "Select an item first.", parent=win)
+            return None
+        return rows_by_id.get(int(selected[0]))
+
+    def load_items(*_args):
+        try:
+            rows = list_quick_products(
+                search_var.get().strip(),
+                include_deleted=bool(include_archived_var.get()),
+            ) or []
+        except Exception as exc:
+            messagebox.showerror("Quick Items", f"Could not load quick items.\n{exc}", parent=win)
+            return
+        tree.delete(*tree.get_children())
+        rows_by_id.clear()
+        active_count = 0
+        archived_count = 0
+        for raw in rows:
+            row = dict(raw)
+            pid = int(row_get(row, "id", 0) or 0)
+            if not pid:
+                continue
+            archived = bool(int(row_get(row, "is_deleted", 0) or 0))
+            status = "Archived" if archived else "Active"
+            if archived:
+                archived_count += 1
+            else:
+                active_count += 1
+            rows_by_id[pid] = row
+            tree.insert(
+                "",
+                tk.END,
+                iid=str(pid),
+                tags=(("archived" if archived else "active"),),
+                values=(
+                    status,
+                    str(row_get(row, "name", "") or ""),
+                    money(row_get(row, "sell_price", 0.0) or 0.0),
+                    str(row_get(row, "barcode", "") or ""),
+                    pid,
+                ),
+            )
+        summary_var.set(f"{active_count} active   •   {archived_count} archived")
+
+    def edit_selected():
+        row = selected_row()
+        if not row:
+            return
+        pid = int(row_get(row, "id", 0) or 0)
+        dialog = tk.Toplevel(win)
+        dialog.title("Edit Quick Item")
+        dialog.geometry("500x360")
+        dialog.resizable(False, False)
+        dialog.configure(bg=UI.CONTENT_BG)
+        dialog.transient(win)
+        dialog.grab_set()
+        card = Card(dialog, padx=18, pady=18)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+        tk.Label(card.inner, text="Edit quick item", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        tk.Label(
+            card.inner,
+            text=("Archived item — editing does not restore it." if int(row_get(row, "is_deleted", 0) or 0)
+                  else "Changes apply to future scans and sales."),
+            bg=UI.CARD,
+            fg=UI.MUTED,
+        ).pack(anchor="w", pady=(2, 12))
+
+        name_var = tk.StringVar(value=str(row_get(row, "name", "") or ""))
+        price_var = tk.StringVar(value=f"{float(row_get(row, 'sell_price', 0.0) or 0.0):.2f}")
+        barcode_var = tk.StringVar(value=str(row_get(row, "barcode", "") or ""))
+        for label, var in (("Item name", name_var), ("Sell price", price_var), ("Barcode", barcode_var)):
+            tk.Label(card.inner, text=label, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=((8 if label != "Item name" else 0), 4))
+            entry = tk.Entry(card.inner, textvariable=var, font=UI.FONT_MD, bd=1, relief="solid")
+            entry.pack(fill="x", ipady=4)
+
+        def save():
+            name = name_var.get().strip()
+            barcode = _digits_only(barcode_var.get())
+            if not name:
+                messagebox.showerror("Quick Items", "Item name is required.", parent=dialog)
+                return
+            if not barcode or len(barcode) > 13:
+                messagebox.showerror("Quick Items", "Barcode must contain 1 to 13 digits.", parent=dialog)
+                return
+            try:
+                price = max(0.0, float(price_var.get().strip()))
+            except Exception:
+                messagebox.showerror("Quick Items", "Price must be a valid number.", parent=dialog)
+                return
+            try:
+                old_barcode = str(row_get(row, "barcode", "") or "")
+                if barcode != old_barcode:
+                    update_product_barcode(pid, barcode)
+                update_product(
+                    pid,
+                    name,
+                    price,
+                    int(row_get(row, "stock_qty", 0) or 0),
+                    int(row_get(row, "low_stock_level", 0) or 0),
+                    str(row_get(row, "location", "") or ""),
+                    "General" if barcode != old_barcode else "Quick",
+                    str(row_get(row, "brand", "") or ""),
+                )
+            except Exception as exc:
+                messagebox.showerror("Could not save", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+            load_items()
+
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(fill="x", pady=(16, 0))
+        GhostButton(buttons, "Cancel", dialog.destroy).pack(side="right")
+        PrimaryButton(buttons, "Save changes", save).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _e: dialog.destroy())
+        dialog.bind("<Return>", lambda _e: save())
+
+    def restore_selected():
+        row = selected_row()
+        if not row:
+            return
+        if not int(row_get(row, "is_deleted", 0) or 0):
+            messagebox.showinfo("Quick Items", "This item is already active.", parent=win)
+            return
+        if not messagebox.askyesno(
+            "Restore quick item",
+            f"Restore '{row_get(row, 'name', '')}'?\n\nIts barcode will work at the register again.",
+            parent=win,
+        ):
+            return
+        try:
+            restore_product(int(row_get(row, "id", 0) or 0))
+        except Exception as exc:
+            messagebox.showerror("Could not restore", str(exc), parent=win)
+            return
+        load_items()
+
+    def archive_selected():
+        row = selected_row()
+        if not row:
+            return
+        if int(row_get(row, "is_deleted", 0) or 0):
+            messagebox.showinfo("Quick Items", "This item is already archived.", parent=win)
+            return
+        if not messagebox.askyesno(
+            "Archive quick item",
+            f"Archive '{row_get(row, 'name', '')}'?\n\n"
+            "It will stop appearing when scanned, but its sales history is preserved.",
+            parent=win,
+        ):
+            return
+        try:
+            delete_product(int(row_get(row, "id", 0) or 0))
+        except Exception as exc:
+            messagebox.showerror("Could not archive", str(exc), parent=win)
+            return
+        load_items()
+
+    def move_selected_to_products():
+        row = selected_row()
+        if not row:
+            return
+        pid = int(row_get(row, "id", 0) or 0)
+        current_stock = int(row_get(row, "stock_qty", 0) or 0)
+
+        dialog = tk.Toplevel(win)
+        dialog.title("Move Quick Item to Products")
+        dialog.geometry("510x390")
+        dialog.resizable(False, False)
+        dialog.configure(bg=UI.CONTENT_BG)
+        dialog.transient(win)
+        dialog.grab_set()
+
+        card = Card(dialog, padx=18, pady=18)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+        tk.Label(card.inner, text="Move to Products", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        tk.Label(
+            card.inner,
+            text=f"{row_get(row, 'name', '')}   •   {money(row_get(row, 'sell_price', 0.0))}",
+            bg=UI.CARD,
+            fg=UI.MUTED,
+        ).pack(anchor="w", pady=(2, 14))
+
+        qty_var = tk.StringVar(value="0")
+        barcode_var = tk.StringVar()
+        category_var = tk.StringVar(value="General")
+        location_var = tk.StringVar(value=str(row_get(row, "location", "") or ""))
+
+        tk.Label(card.inner, text="Quantity to add", bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        qty_entry = tk.Entry(card.inner, textvariable=qty_var, font=UI.FONT_MD, bd=1, relief="solid")
+        qty_entry.pack(fill="x", ipady=4, pady=(4, 2))
+        tk.Label(
+            card.inner,
+            text=f"Current stock: {current_stock}. The entered amount will be added to it.",
+            bg=UI.CARD,
+            fg=UI.MUTED,
+        ).pack(anchor="w")
+
+        tk.Label(card.inner, text="Product category", bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(12, 0))
+        category_entry = ttk.Combobox(
+            card.inner,
+            textvariable=category_var,
+            values=get_distinct_categories() or [],
+            state="normal",
+        )
+        category_entry.pack(fill="x", pady=(4, 0))
+
+        tk.Label(card.inner, text="Location (optional)", bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(12, 0))
+        tk.Entry(card.inner, textvariable=location_var, font=UI.FONT_MD, bd=1, relief="solid").pack(
+            fill="x", ipady=4, pady=(4, 0)
+        )
+        tk.Label(card.inner, text="Barcode to use in Products", bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(8, 0))
+        ttk.Entry(card.inner, textvariable=barcode_var).pack(fill="x", pady=(4, 0))
+
+        def move():
+            try:
+                add_qty = int(float(qty_var.get().strip()))
+            except Exception:
+                messagebox.showerror("Move to Products", "Quantity must be a whole number.", parent=dialog)
+                return
+            if add_qty < 0:
+                messagebox.showerror("Move to Products", "Quantity cannot be negative.", parent=dialog)
+                return
+            category = category_var.get().strip()
+            if not category or category.casefold() == "quick":
+                messagebox.showerror(
+                    "Move to Products",
+                    "Choose a product category other than Quick.",
+                    parent=dialog,
+                )
+                return
+            new_stock = current_stock + add_qty
+            barcode = barcode_var.get().strip()
+            if not re.fullmatch(r"[0-9]{1,13}", barcode):
+                messagebox.showerror("Move to Products", "Scan or enter the barcode for this product.", parent=dialog)
+                return
+            try:
+                if int(row_get(row, "is_deleted", 0) or 0):
+                    restore_product(pid)
+                if barcode != str(row_get(row, "barcode", "") or ""):
+                    update_product_barcode(pid, barcode)
+                update_product(
+                    pid,
+                    str(row_get(row, "name", "") or ""),
+                    float(row_get(row, "sell_price", 0.0) or 0.0),
+                    new_stock,
+                    int(row_get(row, "low_stock_level", 0) or 0),
+                    location_var.get().strip(),
+                    category,
+                    str(row_get(row, "brand", "") or ""),
+                )
+            except Exception as exc:
+                messagebox.showerror("Could not move item", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+            load_items()
+            if callable(on_catalog_changed):
+                try:
+                    on_catalog_changed()
+                except Exception:
+                    pass
+            messagebox.showinfo(
+                "Moved to Products",
+                f"{row_get(row, 'name', '')} is now a regular product with stock {new_stock}.",
+                parent=win,
+            )
+
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(fill="x", pady=(18, 0))
+        GhostButton(buttons, "Cancel", dialog.destroy).pack(side="right")
+        PrimaryButton(buttons, "Move to Products", move).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _e: dialog.destroy())
+        dialog.bind("<Return>", lambda _e: move())
+        qty_entry.focus_set()
+
+    def use_selected():
+        row = selected_row()
+        if not row:
+            return
+        if int(row_get(row, "is_deleted", 0) or 0):
+            messagebox.showinfo("Quick Items", "Restore this item before using it.", parent=win)
+            return
+        if not callable(on_use):
+            return
+        on_use(str(row_get(row, "barcode", "") or ""))
+        win.destroy()
+
+    PrimaryButton(action_top, "Edit name / price / barcode", edit_selected).pack(side="left")
+    PrimaryButton(
+        action_top,
+        "Move to Products",
+        move_selected_to_products,
+        bg=UI.SUCCESS,
+        activebackground="#15803d",
+    ).pack(side="left", padx=(8, 0))
+    GhostButton(action_top, "Restore", restore_selected).pack(side="left", padx=(8, 0))
+    DangerButton(action_top, "Archive", archive_selected).pack(side="left", padx=(8, 0))
+    if callable(on_use):
+        PrimaryButton(action_bottom, "Use in register", use_selected).pack(side="left")
+    GhostButton(action_bottom, "Close", win.destroy).pack(side="right")
+
+    search_var.trace_add("write", lambda *_args: load_items())
+    include_archived_var.trace_add("write", lambda *_args: load_items())
+    tree.bind("<Double-1>", lambda _e: edit_selected())
+    win.bind("<Escape>", lambda _e: win.destroy())
+    load_items()
+    search_entry.focus_set()
+    return win
+
+
 class ProductsPage(tk.Frame):
     def __init__(self, parent, on_product_added):
         super().__init__(parent, bg=UI.CONTENT_BG)
@@ -6537,6 +7517,7 @@ class ProductsPage(tk.Frame):
         tk.Label(row_stock, text="Stock qty", bg=UI.CARD, fg="#334155", width=16, anchor="w").pack(side="left")
         self.stock_e = tk.Entry(row_stock, bd=1, relief="solid")
         self.stock_e.pack(side="left", fill="x", expand=True)
+        GhostButton(left.inner, "Add Stock to Existing Product", self.add_existing_stock).pack(anchor="w", pady=(2, 4))
 
         btn_row = tk.Frame(left.inner, bg=UI.CARD)
         btn_row.pack(fill="x", pady=(12, 0))
@@ -6596,7 +7577,15 @@ class ProductsPage(tk.Frame):
         GhostButton(search_row, "Search", self.refresh_list).pack(side="left", padx=(0, 8))
         GhostButton(search_row, "Refresh", self.refresh_list).pack(side="left")
         GhostButton(search_row, "Reorder", self.open_reorder_suggestions).pack(side="left", padx=(8, 0))
-
+        GhostButton(
+            search_row,
+            "Quick Items",
+            lambda: open_quick_items_manager(
+                self,
+                on_use=self.on_product_added,
+                on_catalog_changed=self.refresh_list,
+            ),
+        ).pack(side="left", padx=(8, 0))
         cols = ("name", "price", "stock", "barcode", "location", "low")
         self.prod_tree = ttk.Treeview(right.inner, columns=cols, show="headings", height=12)
         self.prod_tree.heading("name", text="Name")
@@ -6650,17 +7639,28 @@ class ProductsPage(tk.Frame):
         self.edit_brand.grid(row=4, column=1, sticky="w", padx=(0, 12))
 
         btns = tk.Frame(edit, bg=UI.CARD)
-        btns.grid(row=4, column=3, columnspan=3, sticky="e", padx=(10, 0), pady=(8, 0))
+        btns.grid(row=5, column=0, columnspan=8, sticky="w", pady=(10, 0))
 
-        PrimaryButton(btns, "Save", self.save_changes).pack(side="left", padx=(0, 8))
-        GhostButton(btns, "Details", self.open_product_details).pack(side="left", padx=(0, 8))
-        DangerButton(btns, "Delete", self.delete_selected).pack(side="left")
+        buttons = (
+            PrimaryButton(btns, "Save", self.save_changes),
+            GhostButton(btns, "Details", self.open_product_details),
+            DangerButton(btns, "Delete", self.delete_selected),
+            GhostButton(btns, "Print Barcode", lambda: self.print_selected_labels(add_stock=False)),
+            PrimaryButton(btns, "Print + Add Stock", lambda: self.print_selected_labels(add_stock=True),
+                          bg=UI.SUCCESS, activebackground="#15803d"),
+            PrimaryButton(btns, "Merge Items", lambda: _offer_definition_window(
+                self, "catalog_groups", selected_barcode=self.selected_barcode)),
+        )
+        columns = 3 if UI.COMPACT else len(buttons)
+        for index, button in enumerate(buttons):
+            button.grid(row=index // columns, column=index % columns, sticky="w", padx=(0, 8),
+                        pady=(0, 4))
 
         self.selected_detail_lbl = tk.Label(
             edit, text="Select an item for cost, supplier, and stock history.",
             bg=UI.CARD, fg=UI.MUTED, anchor="w", justify="left",
         )
-        self.selected_detail_lbl.grid(row=5, column=0, columnspan=8, sticky="ew", pady=(12, 0))
+        self.selected_detail_lbl.grid(row=6, column=0, columnspan=8, sticky="ew", pady=(8, 0))
 
     def open_reorder_suggestions(self):
         win = tk.Toplevel(self)
@@ -6703,7 +7703,8 @@ class ProductsPage(tk.Frame):
             pass
 
         query = self.search_e.get().strip() if hasattr(self, "search_e") else ""
-        rows = list_products(query)
+        rows = [row for row in list_products(query)
+                if str(row_get(row, "category") or "").strip().casefold() != "quick"]
 
         # Some backends return the full list even when a query is provided.
         # To make search always work, we also filter client-side.
@@ -6723,13 +7724,6 @@ class ProductsPage(tk.Frame):
 
         self._product_rows_by_id = {}
         for r in rows:
-            try:
-                p_cat = str(row_get(r, "category") or "").strip()
-                if p_cat.lower() == "quick":
-                    continue
-            except Exception:
-                pass
-
             try:
                 stock = int(row_get(r, "stock_qty", 0) or 0)
             except Exception:
@@ -6756,9 +7750,9 @@ class ProductsPage(tk.Frame):
             location = row_get(r, "location", "")
 
             try:
-                price_str = f"{float(sell_price):.2f}"
+                price_str = money(sell_price).lstrip("$")
             except Exception:
-                price_str = "0.00"
+                price_str = "0"
 
             self.prod_tree.insert("", tk.END, iid=str(pid), tags=tags, values=(
                 name,
@@ -6768,6 +7762,12 @@ class ProductsPage(tk.Frame):
                 str(location or ""),
                 low
             ))
+        if self.selected_product_id and self.prod_tree.exists(str(self.selected_product_id)):
+            self.prod_tree.selection_set(str(self.selected_product_id))
+            self.on_select(None)
+        else:
+            self.selected_product_id = None
+            self.selected_barcode = ""
 
     def on_select(self, event):
         sel = self.prod_tree.selection()
@@ -6917,8 +7917,10 @@ class ProductsPage(tk.Frame):
         try:
             name = self.edit_name.get().strip()
             price = float(self.edit_price.get().strip())
-            stock = int(float(self.edit_stock.get().strip()))
-            low = int(float(self.edit_low.get().strip() or "0"))
+            if price != float(row_get(getattr(self, "_product_rows_by_id", {}).get(self.selected_product_id, {}), "sell_price", 0)):
+                price = sale_price(price)
+            stock = stock_quantity(self.edit_stock.get().strip())
+            low = stock_quantity(self.edit_low.get().strip() or "0")
             location = self.edit_location.get().strip()
             category = self.edit_category.get().strip()
             brand = self.edit_brand.get().strip()
@@ -6955,23 +7957,48 @@ class ProductsPage(tk.Frame):
         self.refresh_list()
 
     def _selected_label_payload(self, qty: int = 1) -> list[dict]:
-        if not self.selected_product_id or not self.selected_barcode:
+        product = getattr(self, "_product_rows_by_id", {}).get(self.selected_product_id)
+        if not product or not self.selected_barcode:
             return []
-        try:
-            qty = max(1, int(float(qty or 1)))
-        except Exception:
-            qty = 1
-        try:
-            price = float(self.edit_price.get().strip() or 0)
-        except Exception:
-            price = 0.0
         return [{
-            "name": self.edit_name.get().strip(),
-            "price": price,
+            "name": str(product["name"]),
+            "price": float(product["sell_price"]),
             "barcode": str(self.selected_barcode or "").strip(),
-            "location": self.edit_location.get().strip() if hasattr(self, "edit_location") else "",
+            "location": str(row_get(product, "location", "") or ""),
             "qty": qty,
         }]
+
+    def print_selected_labels(self, *, add_stock):
+        labels = self._selected_label_payload()
+        if not labels:
+            messagebox.showinfo("Select", "Select a product first.", parent=self)
+            return
+        product_id = self.selected_product_id
+        title = "Print + Add Stock" if add_stock else "Print Barcode"
+        qty = simpledialog.askinteger(title, f"How many labels for {labels[0]['name']}?",
+                                      minvalue=1, initialvalue=1, parent=self)
+        if qty is None:
+            return
+        labels[0]["qty"] = qty
+        try:
+            printed = print_configured_barcodes(labels, title=f"{labels[0]['name']} Labels")
+        except Exception:
+            printed = False
+        if not printed:
+            messagebox.showwarning(title, "Labels were not sent. Check the barcode printer in Settings.", parent=self)
+            return
+        if add_stock:
+            try:
+                updated = adjust_stock(product_id, qty, reason="Stock received / labels printed", movement_type="STOCK_IN")
+            except Exception:
+                updated = False
+            if not updated:
+                messagebox.showwarning(title, "Labels were sent, but stock was not increased. Check the product stock before retrying.", parent=self)
+                return
+            self.refresh_list()
+            messagebox.showinfo(title, f"Printed {qty} labels. Stock increased by {qty}.", parent=self)
+        else:
+            messagebox.showinfo(title, f"Printed {qty} labels.", parent=self)
 
     def send_selected_label_to_host(self):
         labels = self._selected_label_payload(1)
@@ -6984,6 +8011,52 @@ class ProductsPage(tk.Frame):
         else:
             messagebox.showwarning("Not sent", f"Could not send label to Host.\n\n{msg}")
 
+    def add_existing_stock(self):
+        try:
+            quantity = stock_quantity(self.stock_e.get().strip())
+            if quantity <= 0:
+                raise ValueError("Enter the number of units to add in Stock qty.")
+            name = catalog_name_key(self.name_e.get())
+            barcode = _digits_only(self.barcode_e.get())
+            price_text = self.price_e.get().strip()
+            if barcode:
+                existing = find_product_by_barcode(barcode)
+                candidates = [existing] if existing else []
+            elif name:
+                candidates = [row for row in list_products("") if catalog_name_key(row["name"]) == name]
+                if price_text:
+                    price = money_amount(price_text)
+                    candidates = [row for row in candidates if money_amount(row["sell_price"]) == price]
+            elif self.selected_product_id:
+                row = self._product_rows_by_id.get(self.selected_product_id)
+                candidates = [row] if row else []
+            else:
+                raise ValueError("Enter the existing product name or scan its barcode.")
+            candidates = [row for row in candidates if str(row_get(row, "category") or "").casefold() != "quick"]
+            if not candidates:
+                raise ValueError("No matching product found. Check the name, selling price or barcode.")
+            if len(candidates) > 1:
+                candidates.sort(key=lambda row: (-int(row["stock_qty"]), str(row["barcode"])))
+                options = "\n".join(
+                    f"{index + 1}. {row['name']} | {money(row['sell_price'])} | stock {row['stock_qty']} | {row['barcode']}"
+                    for index, row in enumerate(candidates)
+                )
+                choice = simpledialog.askinteger("Choose existing product", options + "\n\nProduct number",
+                                                 initialvalue=1, minvalue=1, maxvalue=len(candidates), parent=self)
+                if choice is None:
+                    return
+                product = candidates[choice - 1]
+            else:
+                product = candidates[0]
+            updated = receive_stock(int(product["id"]), quantity, note="Stock received from Add Product")
+        except (ValueError, RuntimeError, OSError) as exc:
+            messagebox.showerror("Add Stock", str(exc), parent=self)
+            return
+        self.last_barcode.set(f"Added {int(quantity)} to {updated['name']} | Stock {updated['stock_qty']} | {updated['barcode']}")
+        self.stock_e.delete(0, tk.END)
+        self.refresh_list()
+        self.stock_e.focus_set()
+
     def add_clicked(self, print_stock: bool = False, send_host_print: bool = False):
         name = self.name_e.get().strip()
         if not name:
@@ -6991,21 +8064,23 @@ class ProductsPage(tk.Frame):
             return
 
         try:
-            price = float(self.price_e.get().strip())
-        except Exception:
-            messagebox.showerror("Invalid", "Sell price must be a number.")
+            price = sale_price(self.price_e.get().strip())
+            if price < 0:
+                raise ValueError("Negative price")
+        except ValueError:
+            messagebox.showerror("Invalid", "Enter a non-negative whole dollar selling price.")
             return
 
         try:
-            stock = int(float(self.stock_e.get().strip() or "0"))
+            stock = stock_quantity(self.stock_e.get().strip() or "0")
         except Exception:
-            messagebox.showerror("Invalid", "Stock qty must be a number.")
+            messagebox.showerror("Invalid", "Stock qty must be a whole number.")
             return
 
         try:
-            low = int(float(self.low_e.get().strip() or "0"))
+            low = stock_quantity(self.low_e.get().strip() or "0")
         except Exception:
-            messagebox.showerror("Invalid", "Low stock level must be a number.")
+            messagebox.showerror("Invalid", "Low stock level must be a whole number.")
             return
 
         location = self.location_e.get().strip() if hasattr(self, "location_e") else ""
@@ -7036,18 +8111,44 @@ class ProductsPage(tk.Frame):
         category = self.category_cb.get().strip()
         brand = self.brand_e.get().strip()
 
-        barcode = add_product(
-            name=name,
-            category=category,
-            brand=brand,
-            sell_price=price,
-            stock_qty=stock,
-            low_stock_level=low,
-            barcode=(manual_barcode or None),
-            location=location,
-            cost_price=cost_price,
-            supplier=supplier,
-        )
+        try:
+            if not manual_barcode:
+                matches = [row for row in list_products("")
+                           if catalog_name_key(row["name"]) == catalog_name_key(name)
+                           and str(row_get(row, "category") or "").strip().casefold() != "quick"]
+                if matches:
+                    matches.sort(key=lambda row: (float(row["sell_price"]), row["barcode"]))
+                    existing = "\n".join(f"{money(row['sell_price'])}   {row['barcode']}" for row in matches[:5])
+                    if not messagebox.askyesno(
+                        "Products with this name",
+                        f"These products already use the name {name}:\n\n{existing}\n\n"
+                        "Create another product with a new barcode?",
+                        parent=self,
+                    ):
+                        self.search_e.delete(0, tk.END)
+                        self.search_e.insert(0, name)
+                        self.refresh_list()
+                        if len(matches) == 1:
+                            iid = str(matches[0]["id"])
+                            if self.prod_tree.exists(iid):
+                                self.prod_tree.selection_set(iid)
+                                self.prod_tree.see(iid)
+                        return
+            barcode = add_product(
+                name=name,
+                category=category,
+                brand=brand,
+                sell_price=price,
+                stock_qty=stock,
+                low_stock_level=low,
+                barcode=(manual_barcode or None),
+                location=location,
+                cost_price=cost_price,
+                supplier=supplier,
+            )
+        except (ValueError, RuntimeError) as exc:
+            messagebox.showerror("Could not add product", str(exc), parent=self)
+            return
 
         barcode_display = str(barcode or "")
 
@@ -7872,7 +8973,7 @@ class AnalyticsPage(tk.Frame):
 
         GhostButton(
             row,
-            "Email Today",
+            "WhatsApp Today",
             lambda: self.winfo_toplevel().send_daily_report_email_for_day(
                 datetime.now().strftime("%Y-%m-%d"),
                 source="manual",
@@ -10890,21 +11991,21 @@ class ShiftsPage(tk.Frame):
             self.refresh_all()
             try:
                 is_connect = (backend_mode() == "connect")
-                cfg = get_daily_report_email_config()
-                email_ready = (
-                    bool(cfg.get("enabled", True))
-                    and bool(str(cfg.get("sender_email") or "").strip())
-                    and bool(str(cfg.get("smtp_username") or "").strip())
-                    and bool(str(cfg.get("smtp_password") or "").strip())
+                cfg = get_whatsapp_config()
+                whatsapp_ready = (
+                    bool(cfg.get("enabled", False))
+                    and bool(str(cfg.get("phone_number_id") or "").strip())
+                    and bool(str(cfg.get("access_token") or "").strip())
+                    and bool(cfg.get("recipients") or [])
                 )
-                if is_connect or email_ready:
+                if is_connect or whatsapp_ready:
                     self.winfo_toplevel().send_daily_report_email_for_day(
                         datetime.now().strftime("%Y-%m-%d"),
                         source="close",
                         silent=False,
                     )
             except Exception as e:
-                messagebox.showwarning("Daily report email", f"Could not send the close-register report.\n{e}")
+                messagebox.showwarning("Daily report WhatsApp", f"Could not send the close-register report.\n{e}")
 
 
         btns = tk.Frame(box.inner, bg=UI.CARD)
@@ -11174,6 +12275,9 @@ class ShiftsPage(tk.Frame):
         box = Card(win, padx=16, pady=16)
         box.pack(fill="both", expand=True, padx=14, pady=14)
 
+        btns = tk.Frame(box.inner, bg=UI.CARD)
+        btns.pack(side="bottom", fill="x", pady=(12, 0))
+
         tk.Label(box.inner, text=f"Sale {receipt_code}", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
         if bool(int(row_get(sale, "is_voided", 0) or 0)):
             tk.Label(
@@ -11235,8 +12339,6 @@ class ShiftsPage(tk.Frame):
                 money(float(row_get(it, "line_total", 0) or 0))
             ))
 
-        btns = tk.Frame(box.inner, bg=UI.CARD)
-        btns.pack(fill="x", pady=(12, 0))
         if not bool(int(row_get(sale, "is_voided", 0) or 0)):
             PrimaryButton(
                 btns,
@@ -11263,6 +12365,8 @@ class ShiftsPage(tk.Frame):
         win.grab_set()
         card = Card(win, padx=16, pady=16)
         card.pack(fill="both", expand=True, padx=14, pady=14)
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
         HeaderBar(
             card.inner,
             f"Sale {receipt_code}",
@@ -11430,8 +12534,6 @@ class ShiftsPage(tk.Frame):
                 parent=self,
             )
 
-        buttons = tk.Frame(card.inner, bg=UI.CARD)
-        buttons.pack(fill="x", pady=(10, 0))
         PrimaryButton(buttons, "Apply Correction", apply_correction).pack(side="left")
         GhostButton(buttons, "Cancel", win.destroy).pack(side="right")
 
@@ -11733,16 +12835,11 @@ class ShiftsPage(tk.Frame):
         if not sale:
             messagebox.showerror("Missing", "Sale not found.")
             return
-        selected = self.winfo_toplevel().cashier_page._select_gift_items(items)
-        if selected is None:
-            return
-        if not selected:
-            messagebox.showinfo("Gift receipt", "Select at least one item.")
-            return
+        cashier = self.winfo_toplevel().cashier_page
         try:
-            ok = bool(print_configured_gift_receipt(get_store_name(), sale, selected))
-            if not ok:
-                messagebox.showwarning("Print", "Gift receipt was not sent. Check Settings > Receipt Printer and use Test Print.")
+            batches = cashier._select_gift_receipts(items)
+            if batches:
+                cashier._print_gift_receipts(sale, batches, parent=self)
         except Exception as exc:
             messagebox.showerror("Print", str(exc))
 
@@ -12525,8 +13622,14 @@ class ReturnsPage(tk.Frame):
         self.sale = None
         self.items = []
         self.return_map = {}
+        self._today_price_by_item_id = {}
         self.credit_var = tk.StringVar(value="Credit: $0.00")
+        self.selected_summary_var = tk.StringVar(value="0 items selected")
+        self.exchange_session_var = tk.StringVar(value="No exchange credit is currently loaded.")
+        self.return_policy_var = tk.StringVar(value="No receipt loaded.")
         self.status_var = tk.StringVar(value="")
+        self._return_policy = {"limited": False, "expired": False}
+        self._return_window_override_sale_id = None
         self._processing_return = False
         self._build()
 
@@ -12538,44 +13641,94 @@ class ReturnsPage(tk.Frame):
 
         header = Card(content, padx=18, pady=14)
         header.pack(fill="x")
-        HeaderBar(header.inner, "Returns / Exchange",
-                  "Scan the receipt barcode, select items, then create a bon or start an exchange.").pack(fill="x")
+        HeaderBar(
+            header.inner,
+            "Returns & Exchanges",
+            "Return at the amount originally paid, then exchange against today's prices.",
+        ).pack(fill="x")
 
         scan_row = tk.Frame(header.inner, bg=UI.CARD)
         scan_row.pack(fill="x", pady=(12, 0))
 
-        tk.Label(scan_row, text="Scan receipt barcode", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(side="left")
+        tk.Label(scan_row, text="Receipt", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(side="left")
         self.scan_entry = tk.Entry(scan_row, font=("Segoe UI", 14), width=28, bd=1, relief="solid")
-        self.scan_entry.pack(side="left", padx=12)
+        self.scan_entry.pack(side="left", fill="x", expand=True, padx=12, ipady=5)
         self.scan_entry.bind("<Return>", lambda e: self.load_receipt())
         self.scan_entry.focus()
 
-        GhostButton(scan_row, "Load", self.load_receipt).pack(side="left")
-        GhostButton(scan_row, "Clear", self.clear).pack(side="left", padx=(10, 0))
+        PrimaryButton(scan_row, "Load receipt", self.load_receipt).pack(side="left")
+        GhostButton(scan_row, "New return", self.clear).pack(side="left", padx=(10, 0))
 
-        body = Card(content, padx=14, pady=14)
-        body.pack(fill="both", expand=True, pady=(14, 0))
+        session = tk.Frame(
+            content,
+            bg="#ecfdf5",
+            padx=14,
+            pady=10,
+            highlightthickness=1,
+            highlightbackground="#a7f3d0",
+        )
+        session.pack(fill="x", pady=(12, 0))
+        tk.Label(session, text="Exchange session", font=("Segoe UI", 10, "bold"), bg="#ecfdf5", fg="#166534").pack(side="left")
+        tk.Label(session, textvariable=self.exchange_session_var, bg="#ecfdf5", fg="#166534").pack(
+            side="left", padx=(12, 0)
+        )
+        GhostButton(session, "Clear credit", self.clear_exchange_session).pack(side="right")
+        PrimaryButton(session, "Continue shopping", self.continue_exchange).pack(side="right", padx=(0, 8))
+
+        workspace = tk.Frame(content, bg=UI.CONTENT_BG)
+        workspace.pack(fill="both", expand=True, pady=(14, 0))
+        workspace.grid_columnconfigure(0, weight=3)
+        workspace.grid_columnconfigure(1, weight=1, minsize=300)
+        workspace.grid_rowconfigure(0, weight=1)
+
+        body = Card(workspace, padx=14, pady=14)
+        body.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
         top_info = tk.Frame(body.inner, bg=UI.CARD)
         top_info.pack(fill="x")
-        self.sale_info_lbl = tk.Label(top_info, text="No receipt loaded.", bg=UI.CARD, fg=UI.MUTED)
-        self.sale_info_lbl.pack(side="left")
-        tk.Label(top_info, textvariable=self.credit_var, bg=UI.CARD, fg=UI.TEXT, font=("Segoe UI", 11, "bold")).pack(
-            side="right")
+        tk.Label(top_info, text="Items on receipt", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(side="left")
+        self.sale_info_lbl = tk.Label(
+            body.inner,
+            text="No receipt loaded. Scan above or double-click a recent sale below.",
+            bg=UI.CARD,
+            fg=UI.MUTED,
+            anchor="w",
+        )
+        self.sale_info_lbl.pack(fill="x", pady=(4, 0))
+        self.return_policy_lbl = tk.Label(
+            body.inner,
+            textvariable=self.return_policy_var,
+            bg=UI.CARD,
+            fg=UI.MUTED,
+            anchor="w",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.return_policy_lbl.pack(fill="x", pady=(4, 0))
+        tk.Label(
+            top_info,
+            text="Double-click an item to return all available units",
+            bg=UI.CARD,
+            fg=UI.MUTED,
+        ).pack(side="right")
 
-        cols = ("item", "price", "remaining_qty", "return_qty")
-        self.tree = ttk.Treeview(body.inner, columns=cols, show="headings", height=14, selectmode="browse")
+        cols = ("item", "price", "today_price", "remaining_qty", "return_qty", "line_credit")
+        self.tree = ttk.Treeview(body.inner, columns=cols, show="headings", height=13, selectmode="browse")
         self.tree.heading("item", text="Item")
-        self.tree.heading("price", text="Price")
-        self.tree.heading("remaining_qty", text="Remaining")
-        self.tree.heading("return_qty", text="Return Qty")
+        self.tree.heading("price", text="Paid Each")
+        self.tree.heading("today_price", text="Today")
+        self.tree.heading("remaining_qty", text="Available")
+        self.tree.heading("return_qty", text="Returning")
+        self.tree.heading("line_credit", text="Credit")
 
-        self.tree.column("item", width=380, anchor="w")
-        self.tree.column("price", width=90, anchor="e")
-        self.tree.column("remaining_qty", width=90, anchor="center")
-        self.tree.column("return_qty", width=90, anchor="center")
+        self.tree.column("item", width=285, anchor="w")
+        self.tree.column("price", width=80, anchor="e")
+        self.tree.column("today_price", width=80, anchor="e")
+        self.tree.column("remaining_qty", width=75, anchor="center")
+        self.tree.column("return_qty", width=75, anchor="center")
+        self.tree.column("line_credit", width=85, anchor="e")
         self.tree.pack(fill="both", expand=True, pady=(12, 10))
         try:
+            self.tree.tag_configure("selected_return", background="#dbeafe", foreground="#1e3a8a")
             self.tree.tag_configure("returned", background="#fee2e2", foreground="#991b1b")
             self.tree.tag_configure("partial_return", background="#fff7ed", foreground="#9a3412")
         except Exception:
@@ -12583,27 +13736,102 @@ class ReturnsPage(tk.Frame):
 
         self.tree.bind("<Double-1>", lambda e: self.toggle_full_return())
 
-        btn_row = tk.Frame(body.inner, bg=UI.CARD)
-        btn_row.pack(fill="x")
+        item_actions = tk.Frame(body.inner, bg=UI.CARD)
+        item_actions.pack(fill="x")
+        GhostButton(item_actions, "− 1", lambda: self.adjust_selected_qty(-1)).pack(side="left")
+        PrimaryButton(item_actions, "+ 1", lambda: self.adjust_selected_qty(1)).pack(side="left", padx=(8, 0))
+        GhostButton(item_actions, "Set quantity", self.set_return_qty_popup).pack(side="left", padx=(8, 0))
+        GhostButton(item_actions, "Return all items", self.select_all_remaining).pack(side="left", padx=(8, 0))
+        GhostButton(item_actions, "Clear selection", self.clear_selection).pack(side="right")
 
-        # Left action
-        GhostButton(btn_row, "Remove Selected", self.clear_selected).pack(side="left")
+        outcome = Card(workspace, padx=16, pady=16)
+        outcome.grid(row=0, column=1, sticky="nsew")
+        tk.Label(outcome.inner, text="Return summary", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        tk.Label(
+            outcome.inner,
+            textvariable=self.selected_summary_var,
+            font=UI.FONT_MD,
+            bg=UI.CARD,
+            fg=UI.MUTED,
+        ).pack(anchor="w", pady=(10, 2))
+        tk.Label(
+            outcome.inner,
+            textvariable=self.credit_var,
+            font=("Segoe UI", 23, "bold"),
+            bg=UI.CARD,
+            fg=UI.PRIMARY,
+        ).pack(anchor="w")
+        tk.Frame(outcome.inner, height=1, bg="#e2e8f0").pack(fill="x", pady=14)
 
-        # Right actions (next to each other)
-        self.btn_confirm_return = PrimaryButton(btn_row, "Create Bon", lambda: self.confirm_return(as_exchange=False))
-        self.btn_confirm_return.config(bg="#16a34a", activebackground="#15803d")  # green
-        self.btn_confirm_return.pack(side="right")
+        tk.Label(
+            outcome.inner,
+            text="Exchange now",
+            font=("Segoe UI", 11, "bold"),
+            bg=UI.CARD,
+            fg=UI.TEXT,
+        ).pack(anchor="w")
+        tk.Label(
+            outcome.inner,
+            text="Load this credit in the register and choose replacement items at their current price.",
+            wraplength=255,
+            justify="left",
+            bg=UI.CARD,
+            fg=UI.MUTED,
+        ).pack(anchor="w", pady=(3, 8))
+        self.btn_start_exchange = PrimaryButton(outcome.inner, "Start exchange →", self.start_exchange)
+        self.btn_start_exchange.pack(fill="x")
 
-        self.btn_setqty = PrimaryButton(btn_row, "Set Return Qty", self.set_return_qty_popup)
-        self.btn_setqty.config(bg="#facc15", activebackground="#eab308", fg="#111827")  # yellow
-        self.btn_setqty.pack(side="right", padx=(10, 10))
+        tk.Label(
+            outcome.inner,
+            text="Save for later",
+            font=("Segoe UI", 11, "bold"),
+            bg=UI.CARD,
+            fg=UI.TEXT,
+        ).pack(anchor="w", pady=(18, 0))
+        tk.Label(
+            outcome.inner,
+            text="Create and print a bon that can be redeemed in a future sale.",
+            wraplength=255,
+            justify="left",
+            bg=UI.CARD,
+            fg=UI.MUTED,
+        ).pack(anchor="w", pady=(3, 8))
+        self.btn_confirm_return = PrimaryButton(
+            outcome.inner,
+            "Create bon for later",
+            lambda: self.confirm_return(as_exchange=False),
+            bg=UI.SUCCESS,
+            activebackground="#15803d",
+        )
+        self.btn_confirm_return.pack(fill="x")
 
-        self.btn_start_exchange = PrimaryButton(btn_row, "Start Exchange", self.start_exchange)
-        self.btn_start_exchange.pack(side="right", padx=(10, 10))
+        self.btn_setqty = GhostButton(outcome.inner, "Edit selected quantity", self.set_return_qty_popup)
+        self.btn_setqty.pack(fill="x", pady=(8, 0))
+        tk.Label(
+            outcome.inner,
+            text="Value rule\nCredit uses the original net amount paid—not today's catalog price.",
+            wraplength=255,
+            justify="left",
+            bg="#f8fafc",
+            fg=UI.TEXT_SOFT,
+            padx=10,
+            pady=10,
+        ).pack(fill="x", pady=(18, 0))
+        self.btn_policy_override = GhostButton(
+            outcome.inner,
+            "Manager override expired receipt",
+            self.authorize_return_window_override,
+        )
+        self.btn_policy_override.pack(fill="x", pady=(8, 0))
+        self.btn_policy_override.config(state="disabled")
 
-        tk.Label(body.inner, textvariable=self.status_var, bg=UI.CARD, fg=UI.PRIMARY, font=UI.FONT_SM).pack(anchor="w",
-                                                                                                            pady=(
-                                                                                                            10, 0))
+        tk.Label(
+            body.inner,
+            textvariable=self.status_var,
+            bg=UI.CARD,
+            fg=UI.PRIMARY,
+            font=UI.FONT_SM,
+        ).pack(anchor="w", pady=(10, 0))
         # ----------------------------
         # Daily sales (for quick returns)
         # ----------------------------
@@ -12662,6 +13890,50 @@ class ReturnsPage(tk.Frame):
         # Initial load
         self.load_daily_sales(silent=True)
         self.load_bons(silent=True)
+        self.refresh_exchange_status()
+
+    def refresh_exchange_status(self):
+        try:
+            amount = round(max(0.0, float(getattr(self.cashier_page, "exchange_credit", 0.0) or 0.0)), 2)
+        except Exception:
+            amount = 0.0
+        try:
+            bon_codes = list(getattr(self.cashier_page, "exchange_bon_codes", []) or [])
+        except Exception:
+            bon_codes = []
+        if amount > 0.005:
+            source = "bon credit" if bon_codes else "return credit"
+            self.exchange_session_var.set(f"{money(amount)} {source} is ready in the register.")
+        else:
+            self.exchange_session_var.set("No exchange credit is currently loaded.")
+        try:
+            self._recalc_credit()
+        except Exception:
+            pass
+
+    def clear_exchange_session(self):
+        self.cashier_page.clear_exchange_credit_prompt()
+        self.refresh_exchange_status()
+
+    def continue_exchange(self):
+        try:
+            amount = float(getattr(self.cashier_page, "exchange_credit", 0.0) or 0.0)
+        except Exception:
+            amount = 0.0
+        if amount <= 0.005:
+            messagebox.showinfo(
+                "No exchange credit",
+                "Select return items and choose Start exchange, or load an active bon first.",
+                parent=self,
+            )
+            return
+        root = self.winfo_toplevel()
+        if hasattr(root, "show_page"):
+            root.show_page("CashierPage")
+        try:
+            self.cashier_page.scan_entry.focus_set()
+        except Exception:
+            pass
 
     def _build_bons_card(self, content):
         bons = Card(content, padx=14, pady=14)
@@ -12899,9 +14171,19 @@ class ReturnsPage(tk.Frame):
         self.sale = None
         self.items = []
         self.return_map = {}
+        self._today_price_by_item_id = {}
+        self._return_policy = {"limited": False, "expired": False}
+        self._return_window_override_sale_id = None
         self.credit_var.set("Credit: $0.00")
+        self.selected_summary_var.set("0 items selected")
+        self.return_policy_var.set("No receipt loaded.")
         self.status_var.set("")
-        self.sale_info_lbl.config(text="No receipt loaded.")
+        self.sale_info_lbl.config(text="No receipt loaded. Scan above or double-click a recent sale below.")
+        try:
+            self.return_policy_lbl.config(fg=UI.MUTED)
+            self.btn_policy_override.config(state="disabled")
+        except Exception:
+            pass
         try:
             self.tree.delete(*self.tree.get_children())
         except Exception:
@@ -12911,6 +14193,54 @@ class ReturnsPage(tk.Frame):
             self.scan_entry.focus()
         except Exception:
             pass
+        self._recalc_credit()
+
+    def _return_window_allowed(self) -> bool:
+        if not self.sale or not bool(self._return_policy.get("expired")):
+            return True
+        try:
+            return int(self._return_window_override_sale_id or 0) == int(self.sale.get("id") or 0)
+        except Exception:
+            return False
+
+    def _refresh_return_policy_state(self):
+        self._return_policy = return_policy_for_sale(self.sale or {})
+        allowed = self._return_window_allowed()
+        text = return_policy_status_text(self.sale or {})
+        if self._return_policy.get("expired") and allowed:
+            text += " Manager override approved for this return."
+        self.return_policy_var.set(text)
+        try:
+            if self._return_policy.get("expired") and not allowed:
+                self.return_policy_lbl.config(fg=UI.DANGER)
+                self.btn_policy_override.config(state="normal")
+            elif self._return_policy.get("limited"):
+                self.return_policy_lbl.config(fg=UI.SUCCESS)
+                self.btn_policy_override.config(state="disabled")
+            else:
+                self.return_policy_lbl.config(fg=UI.MUTED)
+                self.btn_policy_override.config(state="disabled")
+        except Exception:
+            pass
+
+    def authorize_return_window_override(self):
+        if not self.sale or not self._return_policy.get("expired"):
+            return
+        password = simpledialog.askstring(
+            "Manager authorization",
+            "This receipt is outside its return/exchange period.\n\nEnter the manager password to approve this exception:",
+            show="*",
+            parent=self.winfo_toplevel(),
+        )
+        if password is None:
+            return
+        if not verify_mode_admin_password(password):
+            messagebox.showerror("Denied", "Manager authorization failed.", parent=self)
+            return
+        self._return_window_override_sale_id = int(self.sale.get("id") or 0)
+        self._refresh_return_policy_state()
+        self.status_var.set("Manager approved an exception for this receipt.")
+        self._recalc_credit()
 
     def load_receipt(self):
         code = self.scan_entry.get().strip()
@@ -12925,6 +14255,9 @@ class ReturnsPage(tk.Frame):
         self.all_items = list(items or [])
         self.items = list(items or [])
         self.return_map = {}
+        self._today_price_by_item_id = {}
+        self._return_window_override_sale_id = None
+        self._refresh_return_policy_state()
 
         receipt_code = (sale.get("receipt_code") or "").strip() or str(sale["id"])
         self.sale_info_lbl.config(
@@ -12940,6 +14273,7 @@ class ReturnsPage(tk.Frame):
         for it in self.items:
             sale_item_id = int(it["id"])
             self.return_map[sale_item_id] = 0
+            self._today_price_by_item_id[sale_item_id] = self._current_catalog_price(it)
             sold_qty = self._sold_qty(it)
             returned_qty = self._returned_qty(it)
             remaining_qty = self._remaining_qty(it)
@@ -12951,12 +14285,17 @@ class ReturnsPage(tk.Frame):
             self.tree.insert("", tk.END, iid=str(sale_item_id), values=(
                 it["name"],
                 money(self._return_unit_price(it)),
+                self._today_price_by_item_id[sale_item_id],
                 remaining_qty,
-                0
+                0,
+                money(0),
             ), tags=tags)
 
         self._recalc_credit()
-        self.status_var.set("Select items to return. Double click a row to mark full return.")
+        if self._return_policy.get("expired"):
+            self.status_var.set("This receipt is outside its return period. Manager authorization is required.")
+        else:
+            self.status_var.set("Select items to return. Double click a row to mark full return.")
 
     def _return_unit_price(self, it: dict) -> float:
         """Return unit price the customer actually paid (best effort).
@@ -13019,6 +14358,23 @@ class ReturnsPage(tk.Frame):
 
         return base
 
+    def _current_catalog_price(self, it: dict) -> str:
+        barcode = ""
+        for key in ("product_barcode", "barcode"):
+            barcode = str(it.get(key) or "").strip()
+            if barcode:
+                break
+        if not barcode:
+            return "-"
+        try:
+            for candidate in barcode_candidates(barcode):
+                product = find_product_by_barcode(candidate)
+                if product:
+                    return money(row_get(product, "sell_price", 0.0) or 0.0)
+        except Exception:
+            pass
+        return "Archived"
+
     def _qty_value(self, it: dict, key: str, default: int = 0) -> int:
         try:
             if isinstance(it, dict) and key in it and it.get(key) is not None:
@@ -13045,17 +14401,65 @@ class ReturnsPage(tk.Frame):
 
     def _recalc_credit(self):
         credit = 0.0
+        selected_units = 0
+        selected_lines = 0
         for it in self.items:
             sid = int(it["id"])
             rq = int(self.return_map.get(sid, 0) or 0)
-            if rq <= 0:
-                continue
             remaining_qty = self._remaining_qty(it)
             rq = max(0, min(remaining_qty, rq))
             self.return_map[sid] = rq
             unit_price = float(self._return_unit_price(it) or 0.0)
-            credit += unit_price * rq
+            line_credit = unit_price * rq
+            credit += line_credit
+            if rq > 0:
+                selected_units += rq
+                selected_lines += 1
+            tags = ()
+            sold_qty = self._sold_qty(it)
+            returned_qty = self._returned_qty(it)
+            if rq > 0:
+                tags = ("selected_return",)
+            elif sold_qty > 0 and remaining_qty <= 0:
+                tags = ("returned",)
+            elif returned_qty > 0:
+                tags = ("partial_return",)
+            try:
+                self.tree.item(
+                    str(sid),
+                    values=(
+                        it["name"],
+                        money(unit_price),
+                        self._today_price_by_item_id.get(sid, "-"),
+                        remaining_qty,
+                        rq,
+                        money(line_credit),
+                    ),
+                    tags=tags,
+                )
+            except Exception:
+                pass
         self.credit_var.set(f"Credit: {money(credit)}")
+        if selected_units:
+            self.selected_summary_var.set(
+                f"{selected_units} unit{'s' if selected_units != 1 else ''} across "
+                f"{selected_lines} item{'s' if selected_lines != 1 else ''}"
+            )
+        else:
+            self.selected_summary_var.set("0 items selected")
+        try:
+            pending = float(getattr(self.cashier_page, "exchange_credit", 0.0) or 0.0)
+        except Exception:
+            pending = 0.0
+        try:
+            return_allowed = self._return_window_allowed()
+            self.btn_confirm_return.config(state=("normal" if credit > 0.005 and return_allowed else "disabled"))
+            self.btn_start_exchange.config(
+                state=("normal" if return_allowed and (credit > 0.005 or pending > 0.005) else "disabled")
+            )
+            self.btn_setqty.config(state=("normal" if return_allowed else "disabled"))
+        except Exception:
+            pass
         return credit
 
     def _selected_item(self):
@@ -13136,7 +14540,33 @@ class ReturnsPage(tk.Frame):
             return
         sid = int(it["id"])
         self.return_map[sid] = 0
-        self.tree.set(str(sid), "return_qty", "0")
+        self._recalc_credit()
+
+    def adjust_selected_qty(self, delta: int):
+        it = self._selected_item()
+        if not it:
+            messagebox.showinfo("Choose an item", "Select a receipt item first.", parent=self)
+            return
+        sid = int(it["id"])
+        remaining_qty = self._remaining_qty(it)
+        if remaining_qty <= 0:
+            messagebox.showinfo("Already returned", "This item has no returnable quantity left.", parent=self)
+            return
+        current = int(self.return_map.get(sid, 0) or 0)
+        self.return_map[sid] = max(0, min(remaining_qty, current + int(delta or 0)))
+        self._recalc_credit()
+
+    def select_all_remaining(self):
+        if not self.sale:
+            messagebox.showinfo("Load receipt", "Load a receipt first.", parent=self)
+            return
+        for it in self.items:
+            self.return_map[int(it["id"])] = self._remaining_qty(it)
+        self._recalc_credit()
+
+    def clear_selection(self):
+        for sid in list(self.return_map):
+            self.return_map[sid] = 0
         self._recalc_credit()
 
     def start_exchange(self):
@@ -13178,6 +14608,13 @@ class ReturnsPage(tk.Frame):
             """
             if not self.sale:
                 messagebox.showinfo("Load receipt", "Scan a receipt first.")
+                return
+            if not self._return_window_allowed():
+                messagebox.showwarning(
+                    "Return period expired",
+                    return_policy_status_text(self.sale) + "\n\nUse Manager override to approve an exception.",
+                    parent=self,
+                )
                 return
 
             # Prevent double-click/spam creating multiple credits
@@ -13230,13 +14667,31 @@ class ReturnsPage(tk.Frame):
 
                 try:
                     # Save the return against the ORIGINAL sale (the original sale is NOT modified).
-                    rid, total_return = create_return(int(self.sale["id"]), returned_lines, notes=("Exchange" if as_exchange else "Return"))
+                    return_notes = "Exchange" if as_exchange else "Return"
+                    if (
+                        self._return_policy.get("expired")
+                        and int(self._return_window_override_sale_id or 0) == int(self.sale.get("id") or 0)
+                    ):
+                        approver = "Manager"
+                        try:
+                            shift = get_open_shift()
+                            approver = str(row_get(shift, "employee_name", "") or "Manager").strip() or "Manager"
+                        except Exception:
+                            pass
+                        return_notes = add_return_window_override(return_notes, approver)
+                    rid, total_return = create_return(
+                        int(self.sale["id"]),
+                        returned_lines,
+                        notes=return_notes, credit_only=True,
+                    )
                 except Exception as e:
                     messagebox.showerror("Error", str(e))
                     return
 
                 bon = None
-                if as_exchange:
+                if total_return <= 0.005:
+                    self.status_var.set(f"Return #{rid} reduced the customer's balance.")
+                elif as_exchange:
                     try:
                         self.cashier_page.add_exchange_credit(
                             float(total_return or 0.0),
@@ -13276,13 +14731,16 @@ class ReturnsPage(tk.Frame):
                             "Check Settings > Receipt Printer."
                         )
 
-                if as_exchange:
+                if total_return <= 0.005:
+                    pass
+                elif as_exchange:
                     self.status_var.set(f"Exchange saved (Return #{rid}). Credit ready: {money(total_return)}")
                 elif bon:
                     self.status_var.set(f"Bon {row_get(bon, 'code', '')} created for {money(total_return)} (Return #{rid}).")
                 else:
                     self.status_var.set(f"Return saved (Return #{rid}). Credit ready: {money(total_return)}")
                 self.credit_var.set(f"Credit: {money(total_return)}")
+                self.refresh_exchange_status()
 
                 # Refresh the receipt so remaining qty updates and returned items disappear.
                 try:
@@ -13309,15 +14767,423 @@ class ReturnsPage(tk.Frame):
 
             finally:
                 self._processing_return = False
-                try:
-                    if hasattr(self, "btn_confirm_return"):
-                        self.btn_confirm_return.config(state="normal")
-                    if hasattr(self, "btn_start_exchange"):
-                        self.btn_start_exchange.config(state="normal")
-                    if hasattr(self, "btn_setqty"):
-                        self.btn_setqty.config(state="normal")
-                except Exception:
-                    pass
+                self._recalc_credit()
+
+# ---------------- CUSTOMERS PAGE ----------------
+
+class CustomersPage(tk.Frame):
+    def __init__(self, parent):
+        super().__init__(parent, bg=UI.CONTENT_BG)
+        self._rows = {}
+        wrap = tk.Frame(self, bg=UI.CONTENT_BG)
+        wrap.pack(fill="both", expand=True, padx=(10 if UI.COMPACT else 18), pady=(10 if UI.COMPACT else 18))
+        header = Card(wrap, padx=18, pady=18)
+        header.pack(fill="x")
+        HeaderBar(header.inner, "Customers", "Phone-linked purchases, loyalty status, spending, savings, and visit history.").pack(fill="x")
+
+        controls = tk.Frame(header.inner, bg=UI.CARD)
+        controls.pack(fill="x", pady=(12, 0))
+        self.query_var = tk.StringVar(value="")
+        self.active_only_var = tk.BooleanVar(value=False)
+        query = tk.Entry(controls, textvariable=self.query_var, font=("Segoe UI", 13), width=28, bd=1, relief="solid")
+        query.pack(side="left", ipady=5)
+        query.bind("<Return>", lambda _e: self.refresh())
+        tk.Checkbutton(
+            controls, text="Show active loyalty discounts only", variable=self.active_only_var, command=self.refresh,
+            bg=UI.CARD, fg=UI.TEXT, selectcolor=UI.CARD, activebackground=UI.CARD,
+        ).pack(side="left", padx=12)
+        GhostButton(controls, "Search", self.refresh).pack(side="left")
+        self.summary_var = tk.StringVar(value="")
+        tk.Label(controls, textvariable=self.summary_var, font=UI.FONT_MD, bg=UI.CARD, fg=UI.PRIMARY).pack(side="right")
+
+        card = Card(wrap, padx=12, pady=12)
+        card.pack(fill="both", expand=True, pady=(14, 0))
+        cols = ("name", "phone", "purchases", "spent", "last", "reward")
+        self.tree = ttk.Treeview(card.inner, columns=cols, show="headings", height=18)
+        for col, title, width, anchor in [
+            ("name", "Customer", 180, "w"), ("phone", "Phone", 150, "w"),
+            ("purchases", "Purchases", 80, "center"), ("spent", "Total spent", 105, "e"),
+            ("last", "Last purchase", 155, "w"), ("reward", "Loyalty", 190, "w"),
+        ]:
+            self.tree.heading(col, text=title)
+            self.tree.column(col, width=width, anchor=anchor, stretch=(col in {"name", "reward"}))
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<Double-1>", lambda _e: self.open_selected())
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(fill="x", pady=(10, 0))
+        PrimaryButton(buttons, "Open Customer", self.open_selected).pack(side="left")
+        GhostButton(buttons, "Refresh", self.refresh).pack(side="left", padx=(8, 0))
+
+    def refresh(self):
+        try:
+            rows = list_customers(self.query_var.get(), self.active_only_var.get(), 2000) or []
+        except Exception as exc:
+            messagebox.showerror("Customers", str(exc), parent=self)
+            return
+        self._rows = {}
+        self.tree.delete(*self.tree.get_children())
+        total_spent = 0.0
+        active_count = 0
+        for row in rows:
+            cid = int(row_get(row, "id", 0) or 0)
+            if not cid:
+                continue
+            self._rows[str(cid)] = dict(row)
+            total_spent += float(row_get(row, "total_spent", 0) or 0)
+            benefit_id = row_get(row, "active_benefit_id", None)
+            if benefit_id:
+                active_count += 1
+                expiry = str(row_get(row, "benefit_expires_at", "") or "no expiry")
+                reward = f"{float(row_get(row, 'active_discount_pct', 0) or 0):g}% active · {expiry}"
+            else:
+                point_balance = int(row_get(row, "points_balance", 0) or 0)
+                reward = f"{point_balance} points" if point_balance else "No active reward"
+            self.tree.insert("", tk.END, iid=str(cid), values=(
+                row_get(row, "name", "") or "Unnamed",
+                row_get(row, "phone_e164", ""),
+                int(row_get(row, "purchase_count", 0) or 0),
+                money(row_get(row, "total_spent", 0) or 0),
+                row_get(row, "last_purchase_at", "") or "—",
+                reward,
+            ))
+        self.summary_var.set(f"{len(rows)} customers · {active_count} active · {money(total_spent)} spent")
+
+    def open_selected(self):
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showinfo("Customers", "Select a customer first.", parent=self)
+            return
+        customer_id = int(selected[0])
+        try:
+            data = get_customer_analytics(customer_id, 1000) or {}
+        except Exception as exc:
+            messagebox.showerror("Customer", str(exc), parent=self)
+            return
+        customer = data.get("customer") or {}
+        summary = data.get("summary") or {}
+        benefits = data.get("benefits") or []
+        active = next((b for b in benefits if str(row_get(b, "status", "")) == "ACTIVE"), None)
+
+        win = tk.Toplevel(self)
+        win.title(str(row_get(customer, "name", "") or "Customer"))
+        win.geometry("880x650")
+        win.minsize(700, 520)
+        win.configure(bg=UI.CONTENT_BG)
+        win.transient(self.winfo_toplevel())
+        outer = Card(win, padx=16, pady=16)
+        outer.pack(fill="both", expand=True, padx=14, pady=14)
+        HeaderBar(
+            outer.inner,
+            str(row_get(customer, "name", "") or "Customer"),
+            str(row_get(customer, "phone_e164", "") or ""),
+        ).pack(fill="x")
+
+        stats = tk.Frame(outer.inner, bg=UI.CARD)
+        stats.pack(fill="x", pady=(12, 10))
+        stat_values = [
+            ("Purchases", str(int(row_get(summary, "purchase_count", 0) or 0))),
+            ("Total spent", money(row_get(summary, "total_spent", 0) or 0)),
+            ("Average", money(row_get(summary, "average_purchase", 0) or 0)),
+            ("Loyalty savings", money(row_get(summary, "loyalty_savings", 0) or 0)),
+            ("Points", str(int(row_get(customer, "points_balance", 0) or 0))),
+        ]
+        for i, (label, value) in enumerate(stat_values):
+            box = tk.Frame(stats, bg=UI.SURFACE, highlightthickness=1, highlightbackground=UI.BORDER)
+            box.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 5, 0), ipadx=10, ipady=8)
+            stats.grid_columnconfigure(i, weight=1)
+            tk.Label(box, text=value, font=("Segoe UI", 14, "bold"), bg=UI.SURFACE, fg=UI.TEXT).pack()
+            tk.Label(box, text=label, font=UI.FONT_SM, bg=UI.SURFACE, fg=UI.MUTED).pack()
+        if active:
+            limit = row_get(active, "uses_limit", None)
+            uses = "unlimited uses" if limit is None else f"{max(0, int(limit)-int(row_get(active, 'uses_used', 0) or 0))} uses left"
+            loyalty_text = f"Active reward: {float(row_get(active, 'discount_pct', 0) or 0):g}% · {uses} · expires {row_get(active, 'expires_at', '') or 'never'}"
+        else:
+            loyalty_text = "No active loyalty reward"
+        tk.Label(outer.inner, text=loyalty_text, font=UI.FONT_MD, bg=UI.CARD,
+                 fg=(UI.SUCCESS if active else UI.MUTED)).pack(anchor="w", pady=(0, 8))
+
+        cols = ("date", "receipt", "amount", "payment", "discount", "status")
+        tree = ttk.Treeview(outer.inner, columns=cols, show="headings", height=14)
+        for col, title, width, anchor in [
+            ("date", "Date / time", 155, "w"), ("receipt", "Receipt", 90, "center"),
+            ("amount", "Paid", 95, "e"), ("payment", "Payment", 120, "w"),
+            ("discount", "Loyalty saved", 115, "e"), ("status", "Status", 70, "center"),
+        ]:
+            tree.heading(col, text=title); tree.column(col, width=width, anchor=anchor)
+        sale_ids = {}
+        for sale in data.get("sales") or []:
+            sid = int(row_get(sale, "id", 0) or 0)
+            sale_ids[str(sid)] = sid
+            voided = bool(int(row_get(sale, "is_voided", 0) or 0))
+            tree.insert("", tk.END, iid=str(sid), values=(
+                row_get(sale, "created_at", ""), row_get(sale, "receipt_code", "") or sid,
+                money(row_get(sale, "total_amount", 0) or 0), row_get(sale, "payment_method", ""),
+                money(row_get(sale, "loyalty_discount_amount", 0) or 0), "VOID" if voided else "Active",
+            ))
+        tree.pack(fill="both", expand=True, pady=(4, 10))
+
+        def reprint():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo("Receipt", "Select a purchase first.", parent=win); return
+            try:
+                sale, items = get_sale_receipt_data(sale_ids[sel[0]])
+                ok = bool(print_configured_receipt(get_store_name(), sale, items))
+            except Exception as exc:
+                messagebox.showerror("Receipt", str(exc), parent=win); return
+            if not ok:
+                messagebox.showwarning("Receipt", "Receipt was not sent. Check the configured printer.", parent=win)
+
+        buttons = tk.Frame(outer.inner, bg=UI.CARD)
+        buttons.pack(fill="x")
+        PrimaryButton(buttons, "Reprint Selected", reprint).pack(side="left")
+        GhostButton(buttons, "Close", win.destroy).pack(side="right")
+
+
+class PartialPaymentsPanel(tk.Frame):
+    TENDERS = {"Cash": "CASH", "Whish": "WHISH", "Card": "CREDIT_CARD"}
+
+    def __init__(self, parent, on_close):
+        super().__init__(parent, bg=UI.CARD)
+        self.accounts = {}
+        self._account = None
+        self._payment_requests = {}
+        self._history_payments = {}
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        actions = tk.Frame(self, bg=UI.CARD)
+        actions.grid(row=0, column=0, sticky="ew")
+        GhostButton(actions, "Back to Register", on_close).pack(side="left")
+        self.undo = GhostButton(actions, "Undo Payment", self._undo_payment)
+        self.undo.pack(side="left", padx=(6, 0))
+        self.undo.configure(state="disabled")
+
+        search = tk.Frame(self, bg=UI.CARD)
+        search.grid(row=1, column=0, sticky="ew", pady=6)
+        tk.Label(search, text="Name, phone or receipt", bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        fields = tk.Frame(search, bg=UI.CARD)
+        fields.pack(fill="x")
+        self.query = ttk.Entry(fields, width=14)
+        self.query.pack(side="left", fill="x", expand=True)
+        GhostButton(fields, "Search", self.refresh).pack(side="left", padx=6)
+        self.settled = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fields, text="Include settled", variable=self.settled, command=self.refresh).pack(side="left")
+
+        table_frame = tk.Frame(self, bg=UI.CARD)
+        table_frame.grid(row=2, column=0, sticky="nsew")
+        self.table = ttk.Treeview(table_frame, show="headings", selectmode="browse", height=4,
+                                  columns=("customer", "receipt", "balance"))
+        for column, label, width, anchor in (
+            ("customer", "Customer", 150, "w"),
+            ("receipt", "Receipt", 85, "w"),
+            ("balance", "Balance", 75, "e"),
+        ):
+            self.table.heading(column, text=label)
+            self.table.column(column, width=width, minwidth=55, anchor=anchor, stretch=column == "customer")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.table.configure(yscrollcommand=scrollbar.set)
+        self.table.pack(side="left", fill="both", expand=True)
+        self.table.bind("<<TreeviewSelect>>", self._select_account)
+
+        self.status = tk.StringVar()
+        self._status_label = tk.Label(self, textvariable=self.status, bg=UI.CARD, fg=UI.MUTED, justify="left")
+        self._status_label.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        self.details = tk.Frame(self, bg=UI.CARD)
+        self.details.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        self.receipt_detail = tk.StringVar()
+        tk.Label(self.details, textvariable=self.receipt_detail, bg=UI.CARD, fg=UI.TEXT,
+                 font=UI.FONT_SM).pack(anchor="w")
+        self.amounts = tk.StringVar()
+        tk.Label(self.details, textvariable=self.amounts, bg=UI.CARD, fg=UI.TEXT,
+                 font=UI.FONT_MD).pack(anchor="w", pady=(2, 4))
+
+        history_frame = tk.Frame(self.details, bg=UI.CARD)
+        history_frame.pack(fill="x")
+        self.history = ttk.Treeview(history_frame, columns=("time", "method", "value"), show="headings",
+                                    height=2, selectmode="browse")
+        self.history.bind("<<TreeviewSelect>>", self._update_undo_button)
+        self.history.tag_configure("undone", foreground=UI.MUTED)
+        for key, label, width in (("time", "Payment date", 138), ("method", "Method", 68), ("value", "Amount", 68)):
+            self.history.heading(key, text=label)
+            self.history.column(key, width=width, minwidth=55, stretch=key == "time", anchor="e" if key == "value" else "w")
+        history_scroll = ttk.Scrollbar(history_frame, orient="vertical", command=self.history.yview)
+        history_scroll.pack(side="right", fill="y")
+        self.history.configure(yscrollcommand=history_scroll.set)
+        self.history.pack(side="left", fill="x", expand=True)
+
+        self.form = tk.Frame(self.details, bg=UI.CARD)
+        self.form.pack(fill="x", pady=(6, 0))
+        self.amount = tk.StringVar()
+        self.method = tk.StringVar(value="Cash")
+        tk.Label(self.form, text="Payment $", bg=UI.CARD, fg=UI.TEXT).grid(row=0, column=0, sticky="w")
+        self.entry = ttk.Entry(self.form, textvariable=self.amount, width=8)
+        self.entry.grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Combobox(self.form, values=list(self.TENDERS), textvariable=self.method,
+                     width=6, state="readonly").grid(row=0, column=2, sticky="w", padx=(0, 4))
+        self.form.columnconfigure(3, weight=1)
+        self.pay = PrimaryButton(self.form, "Record Payment", self._record_payment)
+        self.pay.configure(padx=8)
+        self.pay.grid(row=0, column=3, sticky="e")
+
+        self.query.bind("<Return>", self._search)
+        self.query.bind("<KP_Enter>", self._search)
+        self.entry.bind("<Return>", self._submit)
+        self.entry.bind("<KP_Enter>", self._submit)
+        self.table.bind("<Double-1>", self._focus_payment)
+        self.table.bind("<Return>", self._focus_payment)
+        self._show_account(None)
+
+        def layout_panel(event):
+            wide = event.width >= 610
+            self.columnconfigure(1, weight=int(wide))
+            self.rowconfigure(3, weight=0)
+            actions.grid_configure(sticky="nw" if wide else "ew")
+            search.grid_configure(row=0 if wide else 1, column=1 if wide else 0, padx=(10 if wide else 0, 0))
+            self.details.grid_configure(row=2 if wide else 3, column=1 if wide else 0,
+                                        sticky="new" if wide else "ew", padx=(10 if wide else 0, 0))
+            self._status_label.configure(wraplength=max(120, event.width - 8))
+            if not self._account:
+                self.details.grid_remove()
+
+        self.bind("<Configure>", layout_panel)
+
+    def refresh(self, updated_account=None, confirmation=""):
+        uid = (self._account or {}).get("sale_uid")
+        self.accounts = {}
+        self.table.delete(*self.table.get_children())
+        try:
+            accounts = list_partial_payments(self.query.get(), self.settled.get())
+        except Exception as exc:
+            self._show_account(updated_account)
+            prefix = f"{confirmation} " if confirmation else ""
+            self.status.set(f"{prefix}Could not refresh balances. {exc}")
+            return
+
+        for row in accounts:
+            row_uid = row["sale_uid"]
+            self.accounts[row_uid] = row
+            self.table.insert("", tk.END, iid=row_uid, values=(
+                row["customer_name"], row["receipt_code"], money(row["remaining"]),
+            ))
+        if uid in self.accounts:
+            self.table.selection_set(uid)
+            self.table.see(uid)
+        self._show_account(updated_account or self.accounts.get(uid))
+        if updated_account and confirmation:
+            self.status.set(f"{confirmation} Remaining balance {money(updated_account['remaining'])}.")
+        elif accounts:
+            self.status.set(f"{len(accounts)} receipts | {money(sum(row['remaining'] for row in accounts))} outstanding")
+        else:
+            self.status.set("No matching receipts.")
+
+    def _select_account(self, _event):
+        selected = self.table.selection()
+        if selected and selected[0] in self.accounts:
+            account = self.accounts[selected[0]]
+            if account != self._account:
+                self._show_account(account)
+
+    def _show_account(self, account):
+        changed = account != self._account
+        self._account = account
+        self._history_payments.clear()
+        self.undo.configure(state="disabled")
+        if not account:
+            self.details.grid_remove()
+            self.amount.set("")
+            return
+
+        self.details.grid()
+        self.receipt_detail.set(f"Receipt {account['receipt_code']} | {account['customer_phone']}")
+        self.amounts.set(f"Balance {money(account['remaining'])}    Paid {money(account['paid'])}")
+        self.history.delete(*self.history.get_children())
+        labels = {key: label for label, key in self.TENDERS.items()}
+        for row in account["payments"]:
+            method = labels.get(row["method"], row["method"])
+            tags = ("undone",) if row.get("reversed_at") else ()
+            iid = self.history.insert("", tk.END, values=(row["created_at"], method, money(row["amount"])), tags=tags)
+            self._history_payments[iid] = row
+            if row.get("reversed_at"):
+                self.history.insert("", tk.END, values=(row["reversed_at"], "Undone", money(-row["amount"])))
+        if account["credited"]:
+            self.history.insert("", tk.END, values=("", "Returns", money(account["credited"])))
+        if account["remaining"]:
+            self.form.pack(fill="x", pady=(6, 0))
+            if changed:
+                self.amount.set(money(account["remaining"]).lstrip("$"))
+        else:
+            self.form.pack_forget()
+            self.amount.set("")
+
+    def _search(self, _event):
+        self.refresh()
+        return "break"
+
+    def _focus_payment(self, _event):
+        self._select_account(_event)
+        if self._account and self._account["remaining"]:
+            self.entry.focus_set()
+            self.entry.select_range(0, tk.END)
+        return "break"
+
+    def _submit(self, _event):
+        self._record_payment()
+        return "break"
+
+    def _record_payment(self):
+        account = self._account
+        if not account or not account["remaining"]:
+            return
+        try:
+            amount = money_amount(self.amount.get().strip())
+            if not 0 < amount <= account["remaining"]:
+                raise ValueError("Enter a payment up to the current balance.")
+            method = self.TENDERS[self.method.get()]
+            key = (account["sale_uid"], amount, method)
+            request_id = self._payment_requests.setdefault(key, uuid.uuid4().hex)
+            updated = collect_partial_payment(key[0], amount, method, request_id)
+        except Exception as exc:
+            self.status.set(str(exc))
+            return
+        del self._payment_requests[key]
+        self.refresh(updated, "Payment recorded.")
+        self.amount.set("")
+        newest = next((iid for iid, row in self._history_payments.items() if row.get("request_id") == request_id), None)
+        if newest:
+            self.history.selection_set(newest)
+            self.history.see(newest)
+            self._update_undo_button()
+
+    def _selected_payment(self):
+        selected = self.history.selection()
+        return self._history_payments.get(selected[0], {}) if selected else {}
+
+    def _update_undo_button(self, _event=None):
+        self.undo.configure(state="normal" if self._selected_payment().get("can_undo") else "disabled")
+
+    def _undo_payment(self):
+        account = self._account
+        payment = self._selected_payment()
+        if not account or not payment.get("can_undo"):
+            return
+        if not messagebox.askyesno(
+            "Undo Payment",
+            f"Undo {money(payment['amount'])} on receipt {account['receipt_code']} for {account['customer_name']}?\n\n"
+            "This will restore the amount to the customer's balance.",
+            parent=self,
+        ):
+            return
+        try:
+            updated = reverse_partial_payment(account["sale_uid"], payment["request_id"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.status.set(str(exc))
+            return
+        self.refresh(updated, "Payment undone.")
+        self.amount.set("")
+
 
 # ---------------- OFFERS PAGE ----------------
 
@@ -13351,19 +15217,23 @@ class OffersPage(tk.Frame):
             bg=UI.CARD,
             fg=UI.MUTED,
         ).pack(anchor="w", pady=(6, 14))
-        PrimaryButton(seasonal.inner, "Manage Seasonal Sale", self._open_seasonal_sale_manager).pack(anchor="w")
+        PrimaryButton(seasonal.inner, "Put Items on Sale", self._open_seasonal_sale_manager).pack(anchor="w")
 
         bundles = Card(body, padx=18, pady=18)
         bundles.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         tk.Label(bundles.inner, text="Bundle Offers", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
         tk.Label(
             bundles.inner,
-            text="Create offers like 3 jeans for $25.",
+            text="Set one price for a mix, such as one shirt and two pairs of jeans.",
             font=UI.FONT_MD,
             bg=UI.CARD,
             fg=UI.MUTED,
         ).pack(anchor="w", pady=(6, 14))
-        PrimaryButton(bundles.inner, "Manage Bundle Offers", self._open_bundle_offer_manager).pack(anchor="w")
+        bundle_actions = tk.Frame(bundles.inner, bg=UI.CARD)
+        bundle_actions.pack(fill="x")
+        PrimaryButton(bundle_actions, "Build a Mixed Bundle",
+                      lambda: _offer_definition_window(self, "mixed_bundle_offers")).pack(side="left")
+        GhostButton(bundle_actions, "Same-item bundles", self._open_bundle_offer_manager).pack(side="left", padx=8)
 
         warehouse = Card(body, padx=18, pady=18)
         warehouse.grid(row=1, column=0, sticky="nsew", pady=(14, 0), padx=(0, 8))
@@ -13389,8 +15259,18 @@ class OffersPage(tk.Frame):
         ).pack(anchor="w", pady=(6, 14))
         PrimaryButton(wheel.inner, "Manage Spin Wheel", self._open_spin_wheel_manager).pack(anchor="w")
 
+        loyalty = Card(body, padx=18, pady=18)
+        loyalty.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        tk.Label(loyalty.inner, text="Customer Loyalty", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
+        tk.Label(
+            loyalty.inner,
+            text="Set the qualifying purchase, automatic discount, allowed uses, and validity period. Pausing only stops new rewards.",
+            font=UI.FONT_MD, bg=UI.CARD, fg=UI.MUTED, wraplength=900, justify="left",
+        ).pack(anchor="w", pady=(6, 14))
+        PrimaryButton(loyalty.inner, "Manage Customer Loyalty", self._open_loyalty_manager).pack(anchor="w")
+
         bon = Card(body, padx=18, pady=18)
-        bon.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        bon.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         tk.Label(bon.inner, text="Store Credit Bon", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
 
         form = tk.Frame(bon.inner, bg=UI.CARD)
@@ -13441,7 +15321,7 @@ class OffersPage(tk.Frame):
         GhostButton(recent_btns, "Reprint Selected", self._reprint_selected_offer_bon).pack(side="left")
 
         credit = Card(body, padx=18, pady=18)
-        credit.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        credit.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(14, 0))
         tk.Label(credit.inner, text="Pending Store Credit", font=UI.FONT_LG, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
         self.credit_status_var = tk.StringVar(value="")
         tk.Label(credit.inner, textvariable=self.credit_status_var, font=UI.FONT_MD, bg=UI.CARD, fg=UI.MUTED).pack(
@@ -13458,6 +15338,150 @@ class OffersPage(tk.Frame):
 
     def _open_spin_wheel_manager(self):
         return _spin_wheel_manager_window(self)
+
+    def _open_loyalty_manager(self):
+        win = tk.Toplevel(self)
+        win.title("Customer Loyalty")
+        win.geometry("650x600")
+        win.minsize(540, 540)
+        win.configure(bg=UI.CONTENT_BG)
+        win.transient(self.winfo_toplevel())
+        win.grab_set()
+        scroll = VScrollableFrame(win, bg=UI.CONTENT_BG)
+        scroll.pack(fill="both", expand=True)
+        card = Card(scroll.inner, padx=18, pady=18)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        HeaderBar(card.inner, "Customer Loyalty", "Choose one reward system: automatic discount or points.").pack(fill="x")
+
+        try:
+            cfg = get_loyalty_program() or {}
+        except Exception as exc:
+            messagebox.showerror("Customer Loyalty", str(exc), parent=win)
+            win.destroy()
+            return
+
+        saved_mode = str(row_get(cfg, "program_type", "DISCOUNT") or "DISCOUNT").upper()
+        program_status_var = tk.StringVar(value=(
+            saved_mode if bool(int(row_get(cfg, "enrollment_enabled", 0) or 0)) and saved_mode in ("DISCOUNT", "POINTS")
+            else "PAUSED"
+        ))
+        threshold_var = tk.StringVar(value=f"{float(row_get(cfg, 'spend_threshold', 100) or 100):g}")
+        pct_var = tk.StringVar(value=f"{float(row_get(cfg, 'discount_pct', 10) or 10):g}")
+        uses_var = tk.StringVar(value=str(int(row_get(cfg, "benefit_uses", 3) or 0)))
+        days_var = tk.StringVar(value=str(int(row_get(cfg, "benefit_days", 30) or 0)))
+        points_spend_var = tk.StringVar(value=f"{float(row_get(cfg, 'points_spend_per_point', 1) or 1):g}")
+        points_threshold_var = tk.StringVar(value=str(int(row_get(cfg, "points_threshold", 100) or 100)))
+        points_discount_var = tk.StringVar(value=f"{float(row_get(cfg, 'points_reward_value', 10) or 10):g}")
+        points_expiry_var = tk.StringVar(value=str(int(row_get(cfg, "points_expiry_days", 365) or 0)))
+
+        # Keep the main actions at the top so Save is always visible on smaller
+        # screens without maximizing the window.
+        buttons = tk.Frame(card.inner, bg=UI.CARD)
+        buttons.pack(fill="x", pady=(12, 0))
+        GhostButton(buttons, "Close", win.destroy).pack(side="right")
+        PrimaryButton(buttons, "Save Changes", lambda: save()).pack(side="right", padx=(0, 8))
+
+        tk.Label(card.inner, text="Program status", font=("Segoe UI", 11, "bold"),
+                 bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(16, 6))
+        status_box = tk.Frame(card.inner, bg=UI.SURFACE, highlightthickness=1, highlightbackground=UI.BORDER)
+        status_box.pack(fill="x", pady=(0, 6), ipady=4)
+        tk.Radiobutton(
+            status_box,
+            text="AUTOMATIC DISCOUNT - spend enough once, then receive a discount for later visits",
+            variable=program_status_var, value="DISCOUNT",
+            bg=UI.SURFACE, fg=UI.TEXT, selectcolor=UI.SURFACE,
+            activebackground=UI.SURFACE, font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=(6, 2))
+        tk.Radiobutton(
+            status_box,
+            text="POINTS - purchases earn points that unlock one percentage discount",
+            variable=program_status_var, value="POINTS",
+            bg=UI.SURFACE, fg=UI.TEXT, selectcolor=UI.SURFACE,
+            activebackground=UI.SURFACE, font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=2)
+        tk.Radiobutton(
+            status_box,
+            text="PAUSED - do not issue new rewards or points",
+            variable=program_status_var, value="PAUSED",
+            bg=UI.SURFACE, fg=UI.TEXT, selectcolor=UI.SURFACE,
+            activebackground=UI.SURFACE, font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", padx=10, pady=(2, 6))
+        tk.Label(
+            card.inner,
+            text="Only one system runs at a time. Previously earned automatic discounts remain valid; those customers join points after their discount ends.",
+            font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED,
+            wraplength=570, justify="left",
+        ).pack(anchor="w", pady=(0, 12))
+
+        tk.Label(card.inner, text="Automatic Discount settings", font=("Segoe UI", 11, "bold"),
+                 bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(4, 4))
+        form = tk.Frame(card.inner, bg=UI.CARD)
+        form.pack(fill="x")
+        fields = [
+            ("Qualifying purchase ($)", threshold_var, "Example: 100"),
+            ("Automatic discount (%)", pct_var, "Example: 10"),
+            ("Discounted purchases", uses_var, "0 = unlimited uses"),
+            ("Validity period (days)", days_var, "0 = never expires"),
+        ]
+        for row, (label, var, hint) in enumerate(fields):
+            tk.Label(form, text=label, font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).grid(row=row, column=0, sticky="w", pady=7)
+            entry = tk.Entry(form, textvariable=var, font=("Segoe UI", 13), width=14, bd=1, relief="solid")
+            entry.grid(row=row, column=1, sticky="w", padx=(14, 10), pady=7, ipady=4)
+            tk.Label(form, text=hint, font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED).grid(row=row, column=2, sticky="w", pady=7)
+
+        tk.Label(card.inner, text="Points settings", font=("Segoe UI", 11, "bold"),
+                 bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(14, 4))
+        points_form = tk.Frame(card.inner, bg=UI.CARD)
+        points_form.pack(fill="x")
+        points_fields = [
+            ("Dollars spent for 1 point", points_spend_var, "Example: 1 means $1 = 1 point"),
+            ("Points required", points_threshold_var, "Example: 100 points"),
+            ("Next-order discount (%)", points_discount_var, "Example: 10% off once"),
+            ("Points expiry (days)", points_expiry_var, "0 = points never expire"),
+        ]
+        for row, (label, var, hint) in enumerate(points_fields):
+            tk.Label(points_form, text=label, font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).grid(row=row, column=0, sticky="w", pady=7)
+            entry = tk.Entry(points_form, textvariable=var, font=("Segoe UI", 13), width=14, bd=1, relief="solid")
+            entry.grid(row=row, column=1, sticky="w", padx=(14, 10), pady=7, ipady=4)
+            tk.Label(points_form, text=hint, font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED).grid(row=row, column=2, sticky="w", pady=7)
+
+        try:
+            active_count = len(list_customers("", True, 5000) or [])
+        except Exception:
+            active_count = 0
+        tk.Label(
+            card.inner,
+            text=f"Customers with an active reward now: {active_count}",
+            font=UI.FONT_MD, bg=UI.CARD, fg=UI.PRIMARY,
+        ).pack(anchor="w", pady=(16, 4))
+        tk.Label(
+            card.inner,
+            text="Discount mode: the qualifying purchase earns a later reward. Points mode: points earned today can only be used on a future order; using the reward deducts the required points and leaves any extra points.",
+            font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED, wraplength=540, justify="left",
+        ).pack(anchor="w", pady=(2, 10))
+
+        def save():
+            try:
+                saved = set_loyalty_program(
+                    program_status_var.get() != "PAUSED", float(threshold_var.get()), float(pct_var.get()),
+                    int(uses_var.get()), int(days_var.get()),
+                    program_type=("POINTS" if program_status_var.get() == "POINTS" else "DISCOUNT"),
+                    points_per_dollar=1.0,
+                    points_threshold=int(points_threshold_var.get()),
+                    points_reward_value=float(points_discount_var.get()),
+                    points_min_purchase=0.0,
+                    points_max_redemption=0.0,
+                    points_expiry_days=int(points_expiry_var.get()),
+                    points_spend_per_point=float(points_spend_var.get()),
+                )
+            except Exception as exc:
+                messagebox.showerror("Customer Loyalty", str(exc), parent=win)
+                return
+            state = str(row_get(saved, "program_type", "DISCOUNT") or "DISCOUNT").title() \
+                if int(row_get(saved, "enrollment_enabled", 0) or 0) else "Paused"
+            messagebox.showinfo("Customer Loyalty", f"Loyalty program saved and {state}.", parent=win)
+            win.destroy()
+
 
     def _open_warehouse_paper_manager(self):
         return _warehouse_paper_window(self)
@@ -13636,7 +15660,7 @@ class SettingsPage(tk.Frame):
                         variable=self.mode_var).pack(anchor="w", pady=2)
         ttk.Radiobutton(rb, text="Host (main database; share on LAN and mirror to cloud)", value="host", variable=self.mode_var).pack(
             anchor="w", pady=2)
-        ttk.Radiobutton(rb, text="Join (use the Host main database)", value="connect", variable=self.mode_var).pack(anchor="w",
+        ttk.Radiobutton(rb, text="Connect / Join (use the Host main database)", value="connect", variable=self.mode_var).pack(anchor="w",
                                                                                                             pady=2)
         ttk.Radiobutton(rb, text="Cloud (hosted sync with local offline cache)", value="cloud",
                         variable=self.mode_var).pack(anchor="w", pady=2)
@@ -13832,6 +15856,31 @@ class SettingsPage(tk.Frame):
         st_row.pack(fill="x")
         ttk.Entry(st_row, textvariable=self.store_subtitle_var).pack(fill="x")
 
+        # -------- Receipt social QR codes --------
+        receipt_links = get_receipt_social_links()
+        instagram_var = tk.StringVar(value=receipt_links.get("Instagram", ""))
+        facebook_var = tk.StringVar(value=receipt_links.get("Facebook", ""))
+        tk.Label(body.inner, text="Receipt Social QR Codes", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(
+            anchor="w", pady=(18, 6),
+        )
+        for platform, value in (("Instagram", instagram_var), ("Facebook", facebook_var)):
+            row = tk.Frame(body.inner, bg=UI.CARD)
+            row.pack(fill="x", pady=(0, 4))
+            tk.Label(row, text=platform, width=11, anchor="w", bg=UI.CARD).pack(side="left")
+            ttk.Entry(row, textvariable=value).pack(side="left", fill="x", expand=True)
+
+        def save_receipt_links():
+            try:
+                links = set_receipt_social_links(instagram_var.get(), facebook_var.get())
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Receipt Social QR Codes", str(exc), parent=self)
+                return
+            instagram_var.set(links.get("Instagram", ""))
+            facebook_var.set(links.get("Facebook", ""))
+            messagebox.showinfo("Receipt Social QR Codes", "Saved for this register's receipts.", parent=self)
+
+        ttk.Button(body.inner, text="Save Receipt Links", command=save_receipt_links).pack(anchor="w", pady=(4, 0))
+
         # -------- Currency --------
         try:
             self.lbp_rate_var = tk.StringVar(value=f"{float(get_lbp_per_usd() or 89500):.0f}")
@@ -13849,6 +15898,41 @@ class SettingsPage(tk.Frame):
         bind_lbp_grouping(self.lbp_rate_entry)
         tk.Label(rate_row, text="Used for opening/closing drawer counts.", bg=UI.CARD, fg=UI.MUTED).pack(
             side="left", padx=(10, 0))
+
+        # -------- Return / Exchange Policy --------
+        try:
+            saved_return_days = int(get_return_exchange_days() or 0)
+        except Exception:
+            saved_return_days = 0
+        self.return_days_var = tk.StringVar(value=(str(saved_return_days) if saved_return_days > 0 else ""))
+
+        tk.Label(
+            body.inner,
+            text="Return / Exchange Period",
+            font=UI.FONT_MD,
+            bg=UI.CARD,
+            fg=UI.TEXT,
+        ).pack(anchor="w", pady=(18, 6))
+        return_row = tk.Frame(body.inner, bg=UI.CARD)
+        return_row.pack(fill="x")
+        tk.Label(return_row, text="Calendar days", bg=UI.CARD, fg=UI.TEXT).pack(side="left")
+        ttk.Entry(return_row, textvariable=self.return_days_var, width=10).pack(side="left", padx=(10, 8))
+        GhostButton(return_row, "14 days", lambda: self.return_days_var.set("14")).pack(side="left", padx=(0, 6))
+        GhostButton(return_row, "30 days", lambda: self.return_days_var.set("30")).pack(side="left", padx=(0, 6))
+        GhostButton(return_row, "No limit", lambda: self.return_days_var.set("")).pack(side="left")
+        tk.Label(
+            body.inner,
+            text=(
+                "Optional. Leave blank for the current unlimited behavior. "
+                "When set, each new receipt keeps that policy, prints its exact eligibility date, "
+                "and blocks late returns unless a manager approves an exception."
+            ),
+            font=UI.FONT_SM,
+            bg=UI.CARD,
+            fg=UI.MUTED,
+            wraplength=720,
+            justify="left",
+        ).pack(anchor="w", pady=(6, 0))
 
         # -------- Printer -
         pr_cfg = get_printer_config()
@@ -14000,21 +16084,17 @@ class SettingsPage(tk.Frame):
 
         ttk.Button(body.inner, text="Clear Label Queue", command=clear_barcode_queue).pack(anchor="w", pady=(6, 0))
 
-        # -------- Daily Report Email --------
-        tk.Label(body.inner, text="Daily Report Email", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(18, 6))
-        email_cfg = get_daily_report_email_config()
-        self.report_email_enabled_var = tk.BooleanVar(value=bool(email_cfg.get("enabled", True)))
+        # -------- Daily Report WhatsApp --------
+        tk.Label(body.inner, text="Daily Report WhatsApp", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w", pady=(18, 6))
+        email_cfg = get_whatsapp_config()
+        self.report_email_enabled_var = tk.BooleanVar(value=bool(email_cfg.get("enabled", False)))
         self.report_email_recipients_var = tk.StringVar(value=", ".join(email_cfg.get("recipients") or []))
-        self.report_email_sender_var = tk.StringVar(value=email_cfg.get("sender_email", ""))
-        self.report_email_server_var = tk.StringVar(value=email_cfg.get("smtp_server", "smtp.gmail.com"))
-        self.report_email_port_var = tk.StringVar(value=str(email_cfg.get("smtp_port", 587)))
-        self.report_email_user_var = tk.StringVar(value=email_cfg.get("smtp_username", ""))
-        self.report_email_password_var = tk.StringVar(value=email_cfg.get("smtp_password", ""))
-        self.report_email_tls_var = tk.BooleanVar(value=bool(email_cfg.get("use_tls", True)))
+        self.report_email_sender_var = tk.StringVar(value=email_cfg.get("phone_number_id", ""))
+        self.report_email_password_var = tk.StringVar(value=email_cfg.get("access_token", ""))
         self.report_email_time_var = tk.StringVar(value=email_cfg.get("send_time", "19:50"))
 
         def _email_status_text():
-            cfg = get_daily_report_email_config()
+            cfg = get_whatsapp_config()
             send_time = str(cfg.get("send_time") or "19:50").strip() or "19:50"
             today = datetime.now().strftime("%Y-%m-%d")
             last_date = str(cfg.get("last_sent_date") or "").strip()
@@ -14031,11 +16111,11 @@ class SettingsPage(tk.Frame):
             source_text = f" by {source_label}" if source_label else ""
             if last_date:
                 if last_at:
-                    last_text = f"Last emailed: {last_date} at {last_at}{source_text}."
+                    last_text = f"Last sent: {last_date} at {last_at}{source_text}."
                 else:
-                    last_text = f"Last emailed: {last_date}{source_text}."
+                    last_text = f"Last sent: {last_date}{source_text}."
             else:
-                last_text = "Last emailed: never."
+                last_text = "Last sent: never."
             if last_auto_date == today:
                 auto_time_text = f" at {last_auto_at}" if last_auto_at else ""
                 return f"{last_text} Auto-send at {send_time} will skip today because today's automatic report already sent{auto_time_text}."
@@ -14049,7 +16129,7 @@ class SettingsPage(tk.Frame):
         email_grid.pack(fill="x", anchor="w")
         email_grid.grid_columnconfigure(1, weight=1, minsize=360)
 
-        ttk.Checkbutton(email_grid, text="Send daily Excel report", variable=self.report_email_enabled_var).grid(
+        ttk.Checkbutton(email_grid, text="Send daily report on WhatsApp", variable=self.report_email_enabled_var).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 6)
         )
 
@@ -14061,21 +16141,14 @@ class SettingsPage(tk.Frame):
             e.grid(row=r, column=1, sticky="ew", pady=3)
             return e
 
-        _email_row(1, "Recipients", self.report_email_recipients_var)
-        _email_row(2, "Sender email", self.report_email_sender_var)
-        _email_row(3, "SMTP server", self.report_email_server_var)
-        smtp_row = tk.Frame(email_grid, bg=UI.CARD)
-        smtp_row.grid(row=4, column=1, sticky="w", pady=3)
-        ttk.Entry(smtp_row, textvariable=self.report_email_port_var, width=8).pack(side="left")
-        ttk.Checkbutton(smtp_row, text="TLS", variable=self.report_email_tls_var).pack(side="left", padx=(12, 0))
-        tk.Label(email_grid, text="SMTP port", bg=UI.CARD, fg="#334155", width=18, anchor="w").grid(row=4, column=0, sticky="w", pady=3)
-        _email_row(5, "SMTP username", self.report_email_user_var)
-        _email_row(6, "App password", self.report_email_password_var, show="*")
-        _email_row(7, "Auto-send time", self.report_email_time_var, width=12)
+        _email_row(1, "Recipient phones", self.report_email_recipients_var)
+        _email_row(2, "Phone Number ID", self.report_email_sender_var)
+        _email_row(3, "Access token", self.report_email_password_var, show="*")
+        _email_row(4, "Auto-send time", self.report_email_time_var, width=12)
 
         tk.Label(
             body.inner,
-            text="Close Register emails immediately when email is configured. Auto-send runs once per day when the configured time has passed and the app is open. Time accepts 19:50 or 7:50 PM. Gmail requires a 16-character Google App Password, not the normal email password.",
+            text="Close Register sends the summary, Excel report, and PDF on WhatsApp when configured. Auto-send runs once per day when the configured time has passed and the app is open. Enter recipient numbers in international format, for example 96170123456. WhatsApp Cloud API may require an approved template when no user-initiated 24-hour conversation is open.",
             font=UI.FONT_SM,
             bg=UI.CARD,
             fg=UI.MUTED,
@@ -14094,22 +16167,14 @@ class SettingsPage(tk.Frame):
 
         def _save_email_settings(show_message=True):
             try:
-                port = int(str(self.report_email_port_var.get() or "587").strip())
-            except Exception:
-                port = 587
-            try:
-                set_daily_report_email_config(
+                set_whatsapp_config(
                     enabled=bool(self.report_email_enabled_var.get()),
                     recipients=self.report_email_recipients_var.get(),
-                    sender_email=self.report_email_sender_var.get(),
-                    smtp_server=self.report_email_server_var.get(),
-                    smtp_port=port,
-                    smtp_username=self.report_email_user_var.get(),
-                    smtp_password=self.report_email_password_var.get(),
-                    use_tls=bool(self.report_email_tls_var.get()),
+                    phone_number_id=self.report_email_sender_var.get(),
+                    access_token=self.report_email_password_var.get(),
                     send_time=self.report_email_time_var.get(),
                 )
-                saved_cfg = get_daily_report_email_config()
+                saved_cfg = get_whatsapp_config()
                 self.report_email_time_var.set(saved_cfg.get("send_time", "19:50"))
                 self.report_email_status_var.set(_email_status_text())
                 try:
@@ -14119,16 +16184,16 @@ class SettingsPage(tk.Frame):
                 except Exception:
                     pass
                 if show_message:
-                    messagebox.showinfo("Daily report email", "Email settings saved.")
+                    messagebox.showinfo("Daily report WhatsApp", "WhatsApp settings saved.")
                 return True
             except Exception as e:
                 if show_message:
-                    messagebox.showwarning("Daily report email", f"Could not save email settings.\n{e}")
+                    messagebox.showwarning("Daily report WhatsApp", f"Could not save WhatsApp settings.\n{e}")
                 return False
 
         email_btns = tk.Frame(body.inner, bg=UI.CARD)
         email_btns.pack(anchor="w", pady=(8, 0))
-        ttk.Button(email_btns, text="Save Email Settings", command=_save_email_settings).pack(side="left")
+        ttk.Button(email_btns, text="Save WhatsApp Settings", command=_save_email_settings).pack(side="left")
 
         def _send_today_from_settings():
             if not _save_email_settings(show_message=False):
@@ -14142,9 +16207,9 @@ class SettingsPage(tk.Frame):
                 )
                 self.report_email_status_var.set(_email_status_text())
             except Exception as e:
-                messagebox.showwarning("Daily report email", f"Could not send today's report.\n{e}")
+                messagebox.showwarning("Daily report WhatsApp", f"Could not send today's report.\n{e}")
 
-        ttk.Button(email_btns, text="Email Today", command=_send_today_from_settings).pack(side="left", padx=(10, 0))
+        ttk.Button(email_btns, text="WhatsApp Today", command=_send_today_from_settings).pack(side="left", padx=(10, 0))
 
         # -------- Weekly Receipt Builder --------
         weekly_row = tk.Frame(body.inner, bg=UI.CARD)
@@ -14368,6 +16433,11 @@ class SettingsPage(tk.Frame):
                 port = int((self.port_var.get() or "8000").strip())
             except Exception:
                 port = 8000
+            try:
+                return_days = normalize_return_window_days(self.return_days_var.get(), strict=True)
+            except ValueError as exc:
+                messagebox.showerror("Return / Exchange Period", str(exc))
+                return
 
             if mode == "host" and not (1 <= port <= 65535):
                 messagebox.showerror("Port", "Please enter a valid port (1-65535).")
@@ -14415,6 +16485,11 @@ class SettingsPage(tk.Frame):
                 self.lbp_rate_var.set(f"{rate:,}")
             except Exception:
                 messagebox.showerror("Exchange Rate", "Enter a valid whole-number LBP per $1 rate.")
+                return
+            try:
+                set_return_exchange_days(return_days)
+            except Exception as exc:
+                messagebox.showerror("Return / Exchange Period", f"Could not save the policy.\n{exc}")
                 return
             set_backend_config(mode=mode, server_url=url, host_port=port)
 
@@ -14843,7 +16918,7 @@ def _spin_wheel_manager_window(parent):
             if not row:
                 return f"Missing item ({barcode})"
             stock = int(row_get(row, "stock_qty") or 0)
-            suffix = "OUT OF STOCK" if stock <= 0 else f"{stock} in stock"
+            suffix = f"Stock {stock}"
             return f"{row['name']} ({barcode}) - {suffix}"
         return "No prize"
 
@@ -14958,14 +17033,6 @@ def _spin_wheel_manager_window(parent):
                     messagebox.showerror("Item not found", "Enter the barcode of an existing product.", parent=popup)
                     return
                 prize["barcode"] = str(row_get(product, "barcode") or barcode)
-                if bool(enabled_var.get()) and weight > 0 and int(row_get(product, "stock_qty") or 0) <= 0:
-                    if not messagebox.askyesno(
-                        "Item out of stock",
-                        "This item is currently out of stock. Save the prize anyway?\n\n"
-                        "Cashiers will not land on it until the item is restocked.",
-                        parent=popup,
-                    ):
-                        return
             if index is None:
                 prizes.append(prize)
             else:
@@ -15514,6 +17581,18 @@ def _legacy_seasonal_sale_manager_window(parent):
     refresh_results()
 
 
+def _save_offer_ui(parent, save):
+    try:
+        return save()
+    except RuntimeError as exc:
+        if connection_role() != "JOIN" or "Manager authorization is required" not in str(exc):
+            raise
+        password = simpledialog.askstring("Manager access", "Enter the manager password to save the offer.", show="*", parent=parent)
+        if password is None or not verify_mode_admin_password(password):
+            raise ValueError("Manager access was not granted.") from exc
+        return save()
+
+
 def _seasonal_sale_manager_window(parent):
     """Searchable, explicit, and verified seasonal-sale management."""
     win = tk.Toplevel(parent)
@@ -15544,6 +17623,8 @@ def _seasonal_sale_manager_window(parent):
     except Exception:
         enabled_var = tk.BooleanVar(value=False)
     enabled_status = tk.Label(top, bg=UI.CARD, font=UI.FONT_SM)
+    saved_status = tk.StringVar(value="")
+    tk.Label(top, textvariable=saved_status, bg=UI.CARD, fg=UI.SUCCESS, font=UI.FONT_SM).pack(side="right")
 
     def refresh_enabled_status():
         if enabled_var.get():
@@ -15554,7 +17635,7 @@ def _seasonal_sale_manager_window(parent):
     def toggle_enabled():
         requested = bool(enabled_var.get())
         try:
-            set_seasonal_sale_enabled(requested)
+            _save_offer_ui(win, lambda: set_seasonal_sale_enabled(requested))
             if bool(get_seasonal_sale_enabled()) != requested:
                 raise RuntimeError("The saved status could not be verified.")
         except Exception as exc:
@@ -15574,7 +17655,7 @@ def _seasonal_sale_manager_window(parent):
     current_title_var = tk.StringVar(value="Items Currently on Sale")
     tk.Label(left, textvariable=current_title_var, font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
     tk.Label(
-        left, text="Select an item below to remove only that item.",
+        left, text="Move a discount if its barcode is missing or archived.",
         font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED,
     ).pack(anchor="w", pady=(1, 6))
 
@@ -15583,6 +17664,7 @@ def _seasonal_sale_manager_window(parent):
     current_search_var = tk.StringVar()
     current_search_entry = ttk.Entry(current_search_row, textvariable=current_search_var)
     current_search_entry.pack(side="left", fill="x", expand=True)
+    unavailable_only = tk.BooleanVar(value=False)
 
     sale_frame = tk.Frame(left, bg=UI.CARD)
     sale_frame.pack(fill="both", expand=True)
@@ -15599,6 +17681,7 @@ def _seasonal_sale_manager_window(parent):
     sale_tree.configure(yscrollcommand=sale_scroll.set)
     sale_tree.pack(side="left", fill="both", expand=True)
     sale_scroll.pack(side="right", fill="y")
+    sale_tree.tag_configure("unavailable", foreground="#b45309")
 
     right = tk.Frame(content, bg=UI.CARD)
     right.grid(row=1, column=1, sticky="nsew")
@@ -15667,37 +17750,57 @@ def _seasonal_sale_manager_window(parent):
     catalog_by_barcode = {}
     sale_row_barcodes = {}
     result_rows = {}
+    sale_map = {}
+    sale_queue = {}
+    queue_status = tk.StringVar(value="")
+    group_aliases = {}
 
-    def load_catalog(force=False):
-        nonlocal catalog_rows, catalog_by_barcode
-        if catalog_rows and not force:
+    def is_quick_item(row):
+        return str(row_get(row, "category") or "").strip().casefold() == "quick"
+
+    def load_catalog():
+        nonlocal catalog_rows, catalog_by_barcode, group_aliases
+        if catalog_rows:
             return
-        catalog_rows = list(list_products(""))
-        catalog_by_barcode = {
-            str(row_get(row, "barcode") or "").strip(): row
-            for row in catalog_rows if str(row_get(row, "barcode") or "").strip()
-        }
+        groups = get_saved_offer_definitions("catalog_groups")
+        group_aliases = barcode_groups(groups)
+        displayed = {}
+        for row in list_products(""):
+            code = str(row_get(row, "barcode") or "").strip()
+            if not code:
+                continue
+            group_entry = group_aliases.get(code)
+            if group_entry:
+                group = group_entry[1]
+                current = {**dict(row), "name": group["name"], "barcode": group["primary_barcode"],
+                           "sell_price": group["price"], "aliases": " ".join(group["items"])}
+                catalog_by_barcode[code] = current
+                catalog_by_barcode[group["primary_barcode"]] = current
+                displayed[group["primary_barcode"]] = current
+            else:
+                catalog_by_barcode[code] = row
+                displayed[code] = row
+        catalog_rows = list(displayed.values())
 
     def parse_offer():
         try:
             raw = str(offer_value_var.get() or "").strip().replace("%", "").replace("$", "")
-            value = float(raw)
+            value = money_amount(raw)
         except Exception as exc:
             raise ValueError("Enter a valid number for the discount.") from exc
         kind = "percent" if method_var.get() == "Discount %" else "price"
         if kind == "percent" and not (0 < value <= 100):
             raise ValueError("Discount percentage must be between 0 and 100.")
-        if kind == "price" and value <= 0:
-            raise ValueError("Fixed sale price must be greater than zero.")
+        if kind == "price":
+            value = sale_price(raw)
+            if value <= 0:
+                raise ValueError("Fixed sale price must be greater than zero.")
         return kind, value
 
     def offer_details(offer, regular_price):
-        kind = str((offer or {}).get("type") or "percent").lower() if isinstance(offer, dict) else "percent"
-        if kind == "price":
-            new_price = float((offer or {}).get("price") or 0.0)
-            return "Fixed price", new_price
-        pct = float((offer or {}).get("pct") or (offer if not isinstance(offer, dict) else 0.0) or 0.0)
-        return f"{pct:g}% OFF", regular_price * (1.0 - pct / 100.0)
+        new_price = whole_money_round_up(seasonal_unit_price(regular_price, offer))
+        label = "Fixed price" if offer["type"] == "price" else f"{offer['pct']:g}% off"
+        return label, new_price
 
     def row_matches(row, query):
         tokens = re.findall(r"[a-z0-9]+", str(query or "").lower())
@@ -15705,7 +17808,7 @@ def _seasonal_sale_manager_window(parent):
             return True
         haystack = " ".join(
             str(row_get(row, key) or "").lower()
-            for key in ("name", "barcode", "category", "brand", "location")
+            for key in ("name", "barcode", "category", "brand", "location", "aliases")
         )
         return all(
             token in haystack or (len(token) > 3 and token.endswith("s") and token[:-1] in haystack)
@@ -15713,6 +17816,7 @@ def _seasonal_sale_manager_window(parent):
         )
 
     def refresh_current():
+        nonlocal sale_map
         sale_row_barcodes.clear()
         current_children = sale_tree.get_children()
         if current_children:
@@ -15725,10 +17829,18 @@ def _seasonal_sale_manager_window(parent):
             return
         query = current_search_var.get().strip().lower()
         shown = 0
+        eligible_sale_count = 0
+        unavailable_count = 0
         for index, bc in enumerate(sorted(sale_map)):
             offer = sale_map[bc]
             row = catalog_by_barcode.get(str(bc))
-            name = str(row_get(row, "name") or bc)
+            if row is not None and is_quick_item(row):
+                continue
+            unavailable_count += row is None
+            eligible_sale_count += row is not None
+            if unavailable_only.get() and row is not None:
+                continue
+            name = str(row["name"]) if row is not None else "Barcode needs a product"
             regular = float(row_get(row, "sell_price") or 0.0)
             offer_text, new_price = offer_details(offer, regular)
             if query and not (
@@ -15739,12 +17851,16 @@ def _seasonal_sale_manager_window(parent):
             iid = f"sale_{index}"
             sale_tree.insert(
                 "", tk.END, iid=iid,
-                values=(name, money(regular), money(new_price), offer_text, bc),
+                values=(name, money(regular) if row is not None else "—",
+                        money(new_price) if row is not None or offer["type"] == "price" else "—", offer_text, bc),
+                tags=("unavailable",) if row is None else (),
             )
             sale_row_barcodes[iid] = str(bc)
             shown += 1
-        title = f"Items Currently on Sale ({len(sale_map)})"
-        current_title_var.set(title + (f" — {shown} shown" if query else ""))
+        title = f"Items Currently on Sale ({eligible_sale_count})"
+        if unavailable_count:
+            title += f" · {unavailable_count} unavailable"
+        current_title_var.set(title + (f" — {shown} shown" if query or unavailable_only.get() else ""))
 
     def refresh_results():
         selected = {
@@ -15757,7 +17873,6 @@ def _seasonal_sale_manager_window(parent):
             result_tree.delete(*result_children)
         try:
             load_catalog()
-            sale_map = get_seasonal_sales_map()
         except Exception as exc:
             messagebox.showerror("Seasonal Sale", f"Could not load products:\n\n{exc}", parent=win)
             return
@@ -15766,7 +17881,15 @@ def _seasonal_sale_manager_window(parent):
         except ValueError:
             kind, value = "percent", 0.0
 
-        matching = [row for row in catalog_rows if row_matches(row, search_var.get())]
+        query = search_var.get().strip()
+        scanned_matches = []
+        if query.isdigit():
+            for barcode in barcode_candidates(query):
+                match = catalog_by_barcode.get(barcode)
+                if match is not None and not is_quick_item(match):
+                    scanned_matches = [match]
+                    break
+        matching = scanned_matches or [row for row in catalog_rows if row_matches(row, query)]
         for index, row in enumerate(matching):
             bc = str(row_get(row, "barcode") or "").strip()
             if not bc:
@@ -15774,13 +17897,17 @@ def _seasonal_sale_manager_window(parent):
             name = str(row_get(row, "name") or bc)
             regular = float(row_get(row, "sell_price") or 0.0)
             existing = sale_map.get(bc)
+            if not existing and bc in group_aliases:
+                group = group_aliases[bc][1]
+                active = [sale_map[code] for code in group["items"] if code in sale_map]
+                existing = min(active, key=lambda offer: seasonal_unit_price(regular, offer), default=None)
             current_text = offer_details(existing, regular)[0] if existing else "Not on sale"
             if value <= 0:
                 preview = "—"
             elif kind == "price":
                 preview = money(value) if value < regular else "Invalid"
             else:
-                preview = money(regular * (1.0 - value / 100.0))
+                preview = money(whole_money_round_up(seasonal_unit_price(regular, {"type": "percent", "pct": value})))
             iid = f"result_{index}"
             result_rows[iid] = {"barcode": bc, "name": name, "price": regular}
             result_tree.insert(
@@ -15790,21 +17917,26 @@ def _seasonal_sale_manager_window(parent):
             )
             if bc in selected:
                 result_tree.selection_add(iid)
+        if query and len(result_rows) == 1:
+            iid = next(iter(result_rows))
+            result_tree.selection_set(iid)
+            result_tree.focus(iid)
 
-    def apply_selected():
+    def apply_selected(*, enable=False):
         try:
             kind, value = parse_offer()
         except ValueError as exc:
             messagebox.showerror("Seasonal Sale", str(exc), parent=win)
             return
-        selection = result_tree.selection()
-        if not selection:
-            messagebox.showinfo("Seasonal Sale", "Select one or more products first.", parent=win)
+        picked = dict(sale_queue)
+        picked.update({result_rows[iid]["barcode"]: result_rows[iid] for iid in result_tree.selection()})
+        if not picked:
+            messagebox.showinfo("Seasonal Sale", "Select or scan a product first.", parent=win)
             return
         changes = {}
+        replace_barcodes = set()
         invalid = []
-        for iid in selection:
-            row = result_rows.get(iid) or {}
+        for row in picked.values():
             bc = str(row.get("barcode") or "").strip()
             regular = float(row.get("price") or 0.0)
             if kind == "price" and (regular <= 0 or value >= regular):
@@ -15812,6 +17944,8 @@ def _seasonal_sale_manager_window(parent):
             elif bc:
                 value_key = "price" if kind == "price" else "pct"
                 changes[bc] = {"type": kind, value_key: value}
+                if bc in group_aliases:
+                    replace_barcodes.update(code for code in group_aliases[bc][1]["items"] if code != bc)
         if invalid:
             names = "\n".join(f"• {name}" for name in invalid[:8])
             messagebox.showerror(
@@ -15832,7 +17966,9 @@ def _seasonal_sale_manager_window(parent):
             ):
                 return
         try:
-            saved = update_seasonal_sale_items(changes)
+            saved = _save_offer_ui(win, lambda: update_seasonal_sale_items(
+                changes, remove_barcodes=replace_barcodes, enable=enable,
+            ))
             for bc, expected in changes.items():
                 actual = saved.get(bc) or {}
                 value_key = "price" if expected["type"] == "price" else "pct"
@@ -15842,16 +17978,16 @@ def _seasonal_sale_manager_window(parent):
                 ):
                     raise RuntimeError("The saved sale could not be verified.")
         except Exception as exc:
-            messagebox.showerror("Seasonal Sale", f"Nothing was changed:\n\n{exc}", parent=win)
+            messagebox.showerror("Seasonal Sale", f"Could not confirm the saved offers:\n\n{exc}", parent=win)
             return
         refresh_current()
         refresh_results()
-        suffix = "" if enabled_var.get() else "\n\nThe sale is currently OFF. Turn it on above when the store sale starts."
-        messagebox.showinfo(
-            "Seasonal Sale Saved",
-            f"Saved the sale for {len(changes)} product(s).{suffix}",
-            parent=win,
-        )
+        if enable:
+            enabled_var.set(True)
+            refresh_enabled_status()
+        sale_queue.clear()
+        queue_status.set("")
+        saved_status.set(f"Saved offers for {len(changes)} product(s)")
 
     def remove_selected_results_from_sale():
         selection = result_tree.selection()
@@ -15907,7 +18043,7 @@ def _seasonal_sale_manager_window(parent):
         ):
             return
         try:
-            saved = update_seasonal_sale_items(remove_barcodes=barcodes)
+            saved = _save_offer_ui(win, lambda: update_seasonal_sale_items(remove_barcodes=barcodes))
             still_present = [bc for bc in barcodes if bc in saved]
             if still_present:
                 raise RuntimeError("The selected removal could not be verified.")
@@ -15975,7 +18111,7 @@ def _seasonal_sale_manager_window(parent):
         ):
             return
         try:
-            saved = update_seasonal_sale_items(remove_barcodes=list(sale_map))
+            saved = _save_offer_ui(win, lambda: update_seasonal_sale_items(remove_barcodes=list(sale_map)))
             if saved:
                 raise RuntimeError("The remove-all operation could not be verified.")
         except Exception as exc:
@@ -15995,14 +18131,68 @@ def _seasonal_sale_manager_window(parent):
             result_tree.selection_set(*children)
 
     def clear_result_selection():
+        sale_queue.clear()
+        queue_status.set("")
         selection = result_tree.selection()
         if selection:
             result_tree.selection_remove(*selection)
 
+    def queue_selected():
+        for iid in result_tree.selection():
+            row = result_rows[iid]
+            sale_queue[row["barcode"]] = row
+        if sale_queue:
+            queue_status.set(f"{len(sale_queue)} queued")
+        search_var.set("")
+        search_entry.focus_set()
+
+    def move_offer():
+        old_selection = sale_tree.selection()
+        new_selection = result_tree.selection()
+        if len(old_selection) != 1 or len(new_selection) != 1:
+            messagebox.showinfo("Move Discount", "Select one old discount on the left and one product on the right.", parent=win)
+            return
+        old_code = sale_row_barcodes[old_selection[0]]
+        if old_code in catalog_by_barcode:
+            messagebox.showinfo("Move Discount", "Choose a saved barcode that needs a product.", parent=win)
+            return
+        target = result_rows[new_selection[0]]
+        offer = sale_map[old_code]
+        if seasonal_unit_price(target["price"], offer) >= target["price"]:
+            messagebox.showerror("Move Discount", "That discount would not lower the selected product's price.", parent=win)
+            return
+        if target["barcode"] in sale_map and not messagebox.askyesno(
+            "Replace Discount", f"Replace the current discount for {target['name']}?", parent=win,
+        ):
+            return
+        try:
+            _save_offer_ui(win, lambda: update_seasonal_sale_items(
+                {target["barcode"]: offer}, remove_barcodes=[old_code],
+            ))
+        except Exception as exc:
+            messagebox.showerror("Move Discount", str(exc), parent=win)
+            return
+        refresh_current()
+        refresh_results()
+        saved_status.set(f"Moved discount to {target['name']}")
+
     GhostButton(current_search_row, "Search Sale", refresh_current).pack(side="left", padx=(8, 0))
+    tk.Checkbutton(
+        current_search_row, text="Needs a product", variable=unavailable_only, command=refresh_current, bg=UI.CARD,
+    ).pack(side="left", padx=(8, 0))
     current_search_entry.bind("<Return>", lambda _event: refresh_current())
-    GhostButton(search_row, "Search Products", refresh_results).pack(side="left", padx=(8, 0))
-    search_entry.bind("<Return>", lambda _event: refresh_results())
+    GhostButton(search_row, "Find by Name or Barcode", refresh_results).pack(side="left", padx=(8, 0))
+    def search_products(_event):
+        refresh_results()
+        if search_var.get().strip().isdigit() and len(result_tree.selection()) == 1:
+            queue_selected()
+        return "break"
+
+    for key in ("<Return>", "<KP_Enter>"):
+        search_entry.bind(key, search_products)
+    search_var.trace_add("write", lambda *_: refresh_results())
+    GhostButton(search_row, "Queue Selected", queue_selected).pack(side="left", padx=(8, 0))
+    tk.Label(right, textvariable=queue_status, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w")
 
     def use_discount(percent):
         method_var.set("Discount %")
@@ -16017,23 +18207,448 @@ def _seasonal_sale_manager_window(parent):
 
     left_buttons = tk.Frame(button_row, bg=UI.CARD)
     left_buttons.grid(row=0, column=0, sticky="w")
-    DangerButton(left_buttons, "Remove This Item From Sale", remove_selected).pack(side="left", padx=(0, 8))
-    DangerButton(left_buttons, "Remove All (Password)", remove_all_sale_items).pack(side="left")
+    DangerButton(left_buttons, "Remove Item", remove_selected).pack(side="left", padx=(0, 8))
+    DangerButton(left_buttons, "Remove All…", remove_all_sale_items).pack(side="left")
     right_buttons = tk.Frame(button_row, bg=UI.CARD)
     right_buttons.grid(row=0, column=1, sticky="e")
-    GhostButton(right_buttons, "Select Everything", select_all_results).pack(side="left", padx=(0, 8))
+    GhostButton(right_buttons, "Select All", select_all_results).pack(side="left", padx=(0, 8))
     GhostButton(right_buttons, "Clear", clear_result_selection).pack(side="left", padx=(0, 8))
     DangerButton(
-        right_buttons, "Remove Selected From Sale", remove_selected_results_from_sale
+        right_buttons, "Remove Selected", remove_selected_results_from_sale
     ).pack(side="left", padx=(0, 8))
-    PrimaryButton(right_buttons, "Apply / Update Selected Items", apply_selected).pack(side="left")
+    GhostButton(right_buttons, "Save Offers", apply_selected).pack(side="left", padx=(0, 8))
+    PrimaryButton(right_buttons, "Save & Turn On", lambda: apply_selected(enable=True)).pack(side="left")
 
     try:
         load_catalog()
         refresh_current()
         refresh_results()
+        search_entry.focus_set()
     except Exception as exc:
         messagebox.showerror("Seasonal Sale", f"Could not open the sale manager:\n\n{exc}", parent=win)
+
+
+def _offer_definition_window(parent, field, *, selected_barcode=""):
+    merging = field == "catalog_groups"
+    title = "Merge Items" if merging else "Mixed Bundles"
+    try:
+        catalog = {str(row["barcode"]): row for row in list_products("")
+                   if str(row_get(row, "category") or "").casefold() != "quick"}
+        records = get_saved_offer_definitions(field)
+    except Exception as exc:
+        messagebox.showerror(title, str(exc), parent=parent)
+        return
+
+    win = tk.Toplevel(parent)
+    win.title(title)
+    if merging:
+        width = max(850, min(1180, win.winfo_screenwidth() - 60))
+        height = max(590, min(800, win.winfo_screenheight() - 80))
+        win.geometry(f"{width}x{height}")
+        win.minsize(850, 590)
+    else:
+        win.geometry("1060x720")
+        win.minsize(850, 620)
+    win.transient(parent.winfo_toplevel())
+    win.grab_set()
+    card = Card(win, padx=16, pady=14)
+    card.pack(fill="both", expand=True, padx=12, pady=12)
+    description = ("Merge one same-name, same-price set at a time. Click a set or its individual barcodes, then choose the selling price and merge."
+                   if merging else "Pick the products and quantities required for one bundle, then set its total price.")
+    HeaderBar(card.inner, title, description).pack(anchor="w", fill="x", pady=(0, 10))
+    content = tk.Frame(card.inner, bg=UI.CARD)
+    content.pack(fill="both", expand=True)
+    content.grid_columnconfigure(1, weight=1)
+    content.grid_rowconfigure(0, weight=1)
+    left = tk.Frame(content, bg=UI.CARD)
+    left.grid(row=0, column=0, sticky="ns", padx=(0, 12))
+    right = tk.Frame(content, bg=UI.CARD)
+    right.grid(row=0, column=1, sticky="nsew")
+    saved = ttk.Treeview(left, columns=("name", "price"), show="headings", selectmode="browse", height=12)
+    saved.heading("name", text="Saved groups" if merging else "Saved bundles")
+    saved.heading("price", text="Price")
+    saved.column("name", width=160)
+    saved.column("price", width=70, anchor="e")
+    left_actions = tk.Frame(left, bg=UI.CARD)
+    left_actions.pack(side="bottom", fill="x", pady=6)
+    saved.pack(fill="both", expand=True)
+
+    name = tk.StringVar()
+    price = tk.StringVar()
+    primary = tk.StringVar()
+    search = tk.StringVar()
+    same_names = tk.BooleanVar(value=merging)
+    match_key = catalog_duplicate_key if merging else lambda row: catalog_name_key(row["name"])
+    names = Counter(match_key(row) for row in catalog.values())
+    ordered_catalog = sorted(catalog.items(), key=lambda item: (
+        catalog_duplicate_key(item[1]), -int(item[1]["stock_qty"]), str(item[0])))
+    quantity = tk.StringVar(value="1")
+    components = {}
+    active_key = None
+    last_merge_key = None
+
+    def saved_merge_match_key():
+        record = records.get(active_key)
+        if not record or any(code not in catalog for code in record["items"]):
+            return None
+        keys = {catalog_duplicate_key(catalog[code]) for code in record["items"]}
+        return next(iter(keys)) if len(keys) == 1 else None
+
+    form = tk.Frame(right, bg=UI.CARD)
+    form.pack(fill="x", pady=(0, 8))
+    fields = [("Shared name" if merging else "Bundle name", name, 22), ("Selling price" if merging else "Bundle price", price, 8)]
+    if merging:
+        fields.append(("Primary barcode", primary, 16))
+    for column, (label, value, width) in enumerate(fields):
+        tk.Label(form, text=label, bg=UI.CARD).grid(row=0, column=column, sticky="w", padx=(0, 8))
+        ttk.Entry(form, textvariable=value, width=width).grid(row=1, column=column, sticky="ew", padx=(0, 8))
+        form.grid_columnconfigure(column, weight=1 if not column else 0)
+    search_row = tk.Frame(right, bg=UI.CARD)
+    search_row.pack(fill="x", pady=(0, 4))
+    tk.Label(search_row, text="Search name or scan barcode", bg=UI.CARD).pack(side="left", padx=(0, 6))
+    entry = ttk.Entry(search_row, textvariable=search)
+    entry.pack(side="left", fill="x", expand=True)
+    if not merging:
+        tk.Label(search_row, text="Qty", bg=UI.CARD).pack(side="left", padx=(8, 4))
+        ttk.Entry(search_row, textvariable=quantity, width=5).pack(side="left", padx=(0, 6))
+    filter_row = tk.Frame(right, bg=UI.CARD)
+    filter_row.pack(fill="x", pady=(0, 6))
+    if merging:
+        def show_all_duplicates():
+            if active_key:
+                start_new()
+            else:
+                search.set("")
+
+        tk.Label(filter_row, text="Same name and price • One set at a time", bg=UI.CARD, fg=UI.TEXT).pack(side="left")
+        GhostButton(filter_row, "All Duplicates", show_all_duplicates).pack(side="left", padx=(4, 0))
+    else:
+        tk.Checkbutton(filter_row, text="Same names only", variable=same_names, bg=UI.CARD).pack(side="left")
+    actions = tk.Frame(right, bg=UI.CARD)
+    actions.pack(side="bottom", fill="x")
+    status = tk.StringVar()
+    tk.Label(right, textvariable=status, bg=UI.CARD, fg=UI.SUCCESS).pack(side="bottom", anchor="w")
+
+    def make_tree(cols, selectmode, height):
+        frame = tk.Frame(right, bg=UI.CARD)
+        frame.pack(fill="both", expand=True, pady=(0, 8))
+        tree = ttk.Treeview(frame, columns=[col[0] for col in cols], show="headings",
+                            selectmode=selectmode, height=height)
+        for column, label, width in cols:
+            tree.heading(column, text=label)
+            tree.column(column, width=width, stretch=column == "name")
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        return tree
+
+    results = make_tree((("name", "Matching products" if merging else "Product", 190),
+                         ("price", "Price", 68), ("barcode", "Barcode", 128), ("stock", "Stock", 55)),
+                        "extended", 11 if merging else 8)
+    if merging:
+        results.configure(show="tree headings", displaycolumns=("price", "barcode", "stock"))
+        results.heading("#0", text="Duplicate sets and products", anchor="w")
+        results.column("#0", width=250, stretch=True)
+        for suffix, header_color, item_color in (("blue", "#dbeafe", "#eff6ff"),
+                                                  ("green", "#dcfce7", "#f0fdf4")):
+            results.tag_configure(f"set_{suffix}", background=header_color, font=("Segoe UI", 10, "bold"))
+            results.tag_configure(f"item_{suffix}", background=item_color)
+    selected = make_tree((("name", "Selected barcodes" if merging else "Products in this bundle", 250),
+                          ("barcode", "Barcode", 128), ("quantity", "Stock" if merging else "Qty", 55)),
+                         "browse", 3 if merging else 4)
+
+    def update_merge_marks():
+        for group_id in results.get_children():
+            codes = results.get_children(group_id)
+            selected_count = sum(code in components for code in codes)
+            mark = "☑" if selected_count == len(codes) else ("◩" if selected_count else "☐")
+            label = results.item(group_id, "values")[0]
+            results.item(group_id, text=f"{mark} {label} ({len(codes)} barcodes)")
+            for code in codes:
+                mark = "☑" if code in components else "☐"
+                results.item(code, text=f"{mark} {catalog[code]['name']}")
+
+    def refresh_results(*_args):
+        tokens = search.get().strip().casefold().split()
+        exact = next((code for code in barcode_candidates(search.get()) if code in catalog), None) if search.get().strip().isdigit() else None
+        results.delete(*results.get_children())
+        exact_key = match_key(catalog[exact]) if exact else None
+        if merging:
+            # Keep every matching set expanded together and exclude items which
+            # already belong to another saved merge.
+            reserved = {code for key, record in records.items() if key != active_key for code in record["items"]}
+            groups = {}
+            saved_match = saved_merge_match_key()
+            for code, row in ordered_catalog:
+                if code in reserved:
+                    continue
+                key = catalog_duplicate_key(row)
+                if active_key and saved_match is not None and key != saved_match:
+                    continue
+                if active_key and saved_match is None and code not in components:
+                    continue
+                groups.setdefault(key, []).append((code, row))
+            displayed_sets = 0
+            for index, (key, members) in enumerate(groups.items()):
+                if len(members) < 2 and not any(code in components for code, _ in members):
+                    continue
+                if exact and key != exact_key:
+                    continue
+                if not exact and tokens and not any(all(token in f"{row['name']} {code}".casefold() for token in tokens)
+                                                     for code, row in members):
+                    continue
+                group_id = f"set:{index}"
+                shade = "blue" if displayed_sets % 2 == 0 else "green"
+                displayed_sets += 1
+                group_name = members[0][1]["name"]
+                results.insert("", tk.END, iid=group_id, text=f"{group_name} ({len(members)} barcodes)",
+                               values=(group_name, money(key[1] / 100), "", sum(int(row["stock_qty"]) for _, row in members)),
+                               open=True, tags=(f"set_{shade}",))
+                for code, row in members:
+                    results.insert(group_id, tk.END, iid=code, text=row["name"],
+                                   values=(row["name"], money(row["sell_price"]), code, row["stock_qty"]),
+                                   tags=(f"item_{shade}",))
+            results.selection_set([code for code in components if results.exists(code)])
+            update_merge_marks()
+            return
+        for code, row in ordered_catalog:
+            key = match_key(row)
+            if same_names.get() and not exact and names[key] < 2:
+                continue
+            if exact:
+                matching = same_names.get() and key == exact_key
+                if code != exact and not matching:
+                    continue
+            elif not all(token in f"{row['name']} {code}".casefold() for token in tokens):
+                continue
+            results.insert("", tk.END, iid=code, values=(row["name"], money(row["sell_price"]), code, row["stock_qty"]))
+        children = results.get_children()
+        if exact and results.exists(exact):
+            results.selection_set(exact)
+        elif tokens and len(children) == 1:
+            results.selection_set(children[0])
+
+    def refresh_components():
+        selected.delete(*selected.get_children())
+        for code, count in components.items():
+            label = row_get(catalog.get(code), "name", "Product unavailable")
+            value = row_get(catalog.get(code), "stock_qty", "—") if merging else count
+            selected.insert("", tk.END, iid=code, values=(label, code, value))
+
+    def select_merge_items(_event=None):
+        if not merging:
+            return
+        if active_key and saved_merge_match_key() is None:
+            return  # Older incompatible merges can be undone without altering their saved members.
+        visible = [code for group_id in results.get_children() for code in results.get_children(group_id)]
+        chosen = set()
+        for iid in results.selection():
+            if iid in catalog:
+                chosen.add(iid)
+            else:
+                chosen.update(results.get_children(iid))
+        before = set(components)
+        if chosen:
+            focused = results.focus()
+            if focused not in catalog:
+                focused = next(iter(results.get_children(focused)), None) if focused and results.exists(focused) else None
+            preferred_code = focused if focused in chosen else next(code for code in visible if code in chosen)
+            match = catalog_duplicate_key(catalog[preferred_code])
+            chosen = {code for code in chosen if catalog_duplicate_key(catalog[code]) == match}
+            if any(code not in catalog or catalog_duplicate_key(catalog[code]) != match for code in components):
+                components.clear()
+        for code in visible:
+            if code in chosen:
+                components[code] = 1
+            else:
+                components.pop(code, None)
+        # Select the individual barcode rows when a set header is clicked.
+        if set(results.selection()) != chosen:
+            results.selection_set([code for code in visible if code in chosen])
+        available = [code for code in components if code in catalog]
+        if available:
+            preferred = max(available, key=lambda code: int(catalog[code]["stock_qty"]))
+            if not active_key and (not before or not before.intersection(components)):
+                name.set(catalog[preferred]["name"])
+                price.set(money(whole_money_round_up(catalog[preferred]["sell_price"])).lstrip("$"))
+                primary.set(preferred)
+            elif not primary.get().strip() or (primary.get() in catalog and primary.get() not in components):
+                primary.set(preferred)
+        elif not active_key:
+            for value in (name, price, primary):
+                value.set("")
+        refresh_components()
+        update_merge_marks()
+        if before != set(components) or components:
+            status.set(f"{len(components)} barcode(s) selected")
+
+    def click_merge_item(event):
+        if active_key and saved_merge_match_key() is None:
+            return "break"
+        iid = results.identify_row(event.y)
+        if not iid or results.identify_region(event.x, event.y) not in ("tree", "cell"):
+            return None
+        if "indicator" in results.identify_element(event.x, event.y):
+            return None
+        codes = [iid] if iid in catalog else list(results.get_children(iid))
+        match = catalog_duplicate_key(catalog[codes[0]])
+        if any(code not in catalog or catalog_duplicate_key(catalog[code]) != match for code in components):
+            results.selection_set(codes)
+        elif all(code in results.selection() for code in codes):
+            results.selection_remove(codes)
+        else:
+            results.selection_add(codes)
+        results.focus(iid)
+        results.focus_set()
+        return "break"
+
+    def add_component(_event=None, *, matching_name=False):
+        choice = results.selection()
+        if not choice:
+            return "break"
+        if matching_name:
+            selected_key = match_key(catalog[choice[0]])
+            choice = [code for code, row in catalog.items() if match_key(row) == selected_key]
+        try:
+            count = int(quantity.get())
+            if not 1 <= count <= 999:
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror(title, "Enter a quantity between 1 and 999.", parent=win)
+            return "break"
+        for code in choice:
+            components[code] = count
+        refresh_components()
+        entry.focus_set()
+        return "break"
+
+    def remove_component():
+        if merging and active_key and saved_merge_match_key() is None:
+            return
+        for code in selected.selection():
+            components.pop(code, None)
+            if merging and results.exists(code):
+                results.selection_remove(code)
+        refresh_components()
+
+    def refresh_saved():
+        saved.delete(*saved.get_children())
+        for key, record in records.items():
+            saved.insert("", tk.END, iid=key, values=(record["name"], money(record["price"])))
+        if active_key in records:
+            saved.selection_set(active_key)
+
+    def load_selected(_event=None):
+        nonlocal active_key
+        choice = saved.selection()
+        if not choice:
+            return
+        active_key = choice[0]
+        record = records[active_key]
+        name.set(record["name"])
+        price.set(money(record["price"]).lstrip("$"))
+        primary.set(record.get("primary_barcode", ""))
+        components.clear()
+        components.update(record["items"])
+        refresh_components()
+        if merging:
+            search.set("")
+            refresh_results()
+            valid = saved_merge_match_key() is not None
+            merge_button.configure(text="Save Merge", state="normal" if valid else "disabled")
+            if not valid:
+                status.set("This earlier merge contains mismatched or unavailable items. Choose Undo Merge to separate them.")
+
+    def start_new():
+        nonlocal active_key
+        active_key = None
+        saved.selection_remove(*saved.selection())
+        for value in (name, price, primary):
+            value.set("")
+        components.clear()
+        refresh_components()
+        search.set("")
+        refresh_results()
+        if merging:
+            merge_button.configure(text="Merge Selected", state="normal")
+            status.set("")
+        entry.focus_set()
+
+    def save():
+        nonlocal records, active_key, last_merge_key
+        try:
+            if merging:
+                select_merge_items()
+                if len(components) < 2:
+                    raise ValueError("Select at least two barcodes to merge.")
+                keys = {catalog_duplicate_key(catalog[code]) for code in components if code in catalog}
+                if len(keys) != 1 or any(code not in catalog for code in components):
+                    raise ValueError("Only products with the same name and price can be merged.")
+            record = {"name": name.get(), "price": sale_price(price.get().strip()), "items": dict(components)}
+            if merging:
+                code = primary.get().strip()
+                if not code:
+                    raise ValueError("Choose a primary barcode.")
+                if code not in components and find_product_by_barcode_any(code):
+                    raise ValueError("Add the product with that barcode to the group first, or enter a new barcode.")
+                record["primary_barcode"] = code
+            key = active_key or uuid.uuid4().hex
+            records = _save_offer_ui(win, lambda: save_offer_definition(field, key, record))
+            active_key = key
+            if merging:
+                last_merge_key = key
+                start_new()
+            refresh_saved()
+            status.set(f"Saved {record['name']}")
+        except Exception as exc:
+            messagebox.showerror(title, str(exc), parent=win)
+
+    def remove_saved():
+        nonlocal records, last_merge_key
+        key = active_key or (last_merge_key if merging else None)
+        if not key or key not in records:
+            if merging:
+                messagebox.showinfo(title, "Select a saved merge to undo.", parent=win)
+            return
+        label = records[key]["name"]
+        prompt = f"Undo the merge of {label}? Each barcode will return to its original product and price." if merging else f"Remove {label}?"
+        if messagebox.askyesno(title, prompt, parent=win):
+            try:
+                records = _save_offer_ui(win, lambda: save_offer_definition(field, key, None))
+                if key == last_merge_key:
+                    last_merge_key = None
+                start_new()
+                refresh_saved()
+                status.set(f"Merge undone: {label}" if merging else "Removed")
+            except Exception as exc:
+                messagebox.showerror(title, str(exc), parent=win)
+
+    GhostButton(left_actions, "New", start_new).pack(side="left")
+    GhostButton(left_actions, "Undo Merge" if merging else "Remove", remove_saved).pack(side="right")
+    if not merging:
+        GhostButton(search_row, "Add", add_component).pack(side="right", padx=(6, 0))
+        GhostButton(filter_row, "Add Same Name", lambda: add_component(matching_name=True)).pack(side="right")
+    same_names.trace_add("write", refresh_results)
+    GhostButton(actions, "Remove Product", remove_component).pack(side="left")
+    merge_button = PrimaryButton(actions, "Merge Selected" if merging else "Save Bundle", save)
+    merge_button.pack(side="right")
+    saved.bind("<<TreeviewSelect>>", load_selected)
+    if merging:
+        results.bind("<Button-1>", click_merge_item)
+        results.bind("<<TreeviewSelect>>", select_merge_items)
+        entry.bind("<Return>", lambda _event: refresh_results())
+        entry.bind("<KP_Enter>", lambda _event: refresh_results())
+    else:
+        results.bind("<Double-1>", add_component)
+        entry.bind("<Return>", add_component)
+        entry.bind("<KP_Enter>", add_component)
+    search.trace_add("write", refresh_results)
+    refresh_saved()
+    refresh_results()
+    if merging and results.exists(selected_barcode):
+        results.see(selected_barcode)
+    entry.focus_set()
 
 
 def _bundle_offer_manager_window(parent):
@@ -16213,7 +18828,7 @@ def _bundle_offer_manager_window(parent):
         except Exception:
             qty = 0
         try:
-            offer_price = float(str(price_var.get() or "").strip().replace("$", ""))
+            offer_price = sale_price(str(price_var.get() or "").strip().replace("$", ""))
         except Exception:
             offer_price = 0.0
         if qty < 2:
@@ -16965,13 +19580,39 @@ class DataHealthPage(tk.Frame):
         self.refresh()
 
 
+def _acknowledge_update_after_layout(app):
+    acknowledgment = app_update.acknowledge_startup()
+    if acknowledgment is None:
+        return
+    result_path = acknowledgment.with_name("result.json")
+
+    def wait_for_installer():
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            result = {}
+        if result.get("state") == "success":
+            os.environ.pop("MASKPOS_UPDATE_NONCE", None)
+            os.environ.pop("MASKPOS_UPDATE_ACK_PATH", None)
+            resume_background_services()
+            app.deiconify()
+            app.after(300, app._check_unclosed_shift)
+        elif result.get("state") != "failed":
+            app.after(250, wait_for_installer)
+
+    wait_for_installer()
+
+
 if __name__ == "__main__":
     _acquire_single_instance()
-    # _start_host_server_if_needed()  # server is started by backend_init() when mode == 'host'
-    backend_init(APP_TITLE, interactive=True)
-
-    app = MaskPOS()
     try:
+        checking_update = bool(os.environ.get("MASKPOS_UPDATE_NONCE") and os.environ.get("MASKPOS_UPDATE_ACK_PATH"))
+        backend_init(APP_TITLE, interactive=not checking_update)
+        app = MaskPOS()
+        if checking_update:
+            app.withdraw()
+            app.update_idletasks()
+            _acknowledge_update_after_layout(app)
         app.mainloop()
     finally:
         _release_single_instance()

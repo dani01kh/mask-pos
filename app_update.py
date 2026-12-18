@@ -14,10 +14,11 @@ from pathlib import Path
 import requests
 
 
-APP_VERSION = "3.16"
+APP_VERSION = "3.16.15"
 GITHUB_REPO = "dani01kh/mask-pos"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 INSTALLER_SCRIPT_NAME = "install_maskpos_update.ps1"
+INSTALLER_READY_TIMEOUT = 120
 
 PROTECTED_FILES = {
     "pos.db",
@@ -30,6 +31,7 @@ PROTECTED_FILES = {
     "maskpos.lock",
     "cashier_recovery.json",
     "pending_exchange_credit.json",
+    ".restore_pending.json",
 }
 PROTECTED_DIRS = {
     "backups",
@@ -43,6 +45,19 @@ PROTECTED_DIRS = {
 
 def current_version() -> str:
     return APP_VERSION
+
+
+def acknowledge_startup() -> Path | None:
+    """Tell the installer the updated register has initialized."""
+    nonce = os.environ.get("MASKPOS_UPDATE_NONCE", "")
+    target = os.environ.get("MASKPOS_UPDATE_ACK_PATH", "")
+    if not nonce or not target:
+        return None
+    path = Path(target)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps({"nonce": nonce, "pid": os.getpid(), "version": APP_VERSION}), encoding="utf-8")
+    os.replace(temporary, path)
+    return path
 
 
 def _version_parts(value: str) -> tuple:
@@ -123,7 +138,7 @@ def download_update(info: dict, progress=None) -> Path:
         raise RuntimeError("The selected GitHub update asset is not a ZIP file.")
     zip_path = update_dir / asset_name
     expected_sha256 = str(info.get("asset_sha256") or "").strip().lower()
-    if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise RuntimeError("GitHub returned an invalid SHA-256 digest for this update.")
 
     with requests.get(url, stream=True, timeout=30) as response:
@@ -302,6 +317,9 @@ def launch_installer(
     zip_path = Path(zip_path).resolve()
     app_dir_path = Path(app_dir).resolve()
     restart = Path(restart_exe or sys.executable).resolve()
+    expected_sha256 = str(expected_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise RuntimeError("A verified SHA-256 digest is required before installing an update.")
     _preflight_install(zip_path, app_dir_path, restart)
 
     update_root = _update_root()
@@ -317,7 +335,9 @@ def launch_installer(
 
     args = [
         _powershell_executable(),
+        "-NoLogo",
         "-NoProfile",
+        "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
         "-File",
@@ -340,10 +360,7 @@ def launch_installer(
     if expected_version:
         args.extend(["-ExpectedVersion", expected_version])
     expected_sha256 = str(expected_sha256 or "").strip().lower()
-    if expected_sha256:
-        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
-            raise RuntimeError("Invalid expected update SHA-256 value.")
-        args.extend(["-ExpectedSha256", expected_sha256])
+    args.extend(["-ExpectedSha256", expected_sha256])
 
     with open(process_log_path, "ab", buffering=0) as process_log:
         process = subprocess.Popen(
@@ -358,22 +375,22 @@ def launch_installer(
             ),
         )
 
-    ready = False
-    # Windows PowerShell 5.1 can take several seconds to initialize on older
-    # store PCs or while antivirus scans the copied script.
-    deadline = time.time() + 15.0
-    while time.time() < deadline:
+    # Allow PowerShell to initialize and verify the ZIP while the register stays open.
+    deadline = time.monotonic() + INSTALLER_READY_TIMEOUT
+    marker = ""
+    message = ""
+    while True:
         if result_path.is_file():
             try:
                 # Windows PowerShell 5.1's `Set-Content -Encoding UTF8` writes
                 # a BOM. utf-8-sig accepts that output as well as BOM-less JSON.
                 state = json.loads(result_path.read_text(encoding="utf-8-sig")) or {}
                 marker = str(state.get("state") or state.get("status") or "").strip().lower()
+                message = str(state.get("message") or "").strip()
                 if marker in {"waiting_for_parent", "ready", "running"}:
-                    ready = True
                     break
                 if marker in {"failed", "error"}:
-                    raise RuntimeError(str(state.get("message") or "The update installer failed to start."))
+                    raise RuntimeError(message or "The update installer failed to start.")
             except RuntimeError:
                 raise
             except Exception:
@@ -389,17 +406,18 @@ def launch_installer(
                 f"The update installer exited before Mask POS closed (code {exit_code})."
                 + (f"\n\n{detail}" if detail else "")
             )
-        time.sleep(0.1)
-
-    if not ready:
-        try:
-            process.terminate()
-        except Exception:
-            pass
-        raise RuntimeError(
-            "The update installer did not confirm that it was ready. "
-            f"Mask POS stayed open. See {process_log_path}"
-        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            detail = f"\n\nLast installer status: {message}" if message else ""
+            raise RuntimeError(
+                f"The update installer did not become ready within {INSTALLER_READY_TIMEOUT} seconds. "
+                f"Mask POS stayed open.{detail}\n\nInstaller log: {process_log_path}"
+            )
+        time.sleep(min(0.1, remaining))
 
     return {
         "job_dir": str(job_dir),
