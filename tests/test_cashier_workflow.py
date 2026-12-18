@@ -98,7 +98,7 @@ def quick_item_dialog(typed_name, expected_name, navigate=0):
         price = form.grid_slaves(row=0, column=1)[0]
         name = form.grid_slaves(row=1, column=1)[0]
         assert focused[-1] is price
-        price.insert(0, "9.50")
+        price.insert(0, "10")
         if not typed_name:
             bindings[price, "<Return>"](type("Event", (), {"widget": price})())
             return
@@ -115,7 +115,7 @@ def quick_item_dialog(typed_name, expected_name, navigate=0):
     assert result["name"] == expected_name, result
     return result
 
-assert quick_item_dialog("ja", "Jacket") == {"name": "Jacket", "price": 9.5, "barcode": ""}
+assert quick_item_dialog("ja", "Jacket") == {"name": "Jacket", "price": 10, "barcode": ""}
 assert quick_item_dialog("sh", "Shirt", navigate=1)["name"] == "Shirt"
 assert quick_item_dialog("Windbreaker", "Windbreaker")["name"] == "Windbreaker"
 assert quick_item_dialog("win", "Windbreaker")["name"] == "Windbreaker"
@@ -135,9 +135,9 @@ cashier._add_from_picker_keyboard(None)
 assert len(cashier.cart_lines) == 1, "Picked an ambiguous same-name result"
 cashier._picker_query.set(other)
 cashier._add_from_picker_keyboard(None)
-cashier.add_or_increment_quick_item("Manual item", 2.25)
-cashier.add_or_increment_quick_item("  manual   ITEM  ", 2.25)
-cashier.add_or_increment_quick_item("Manual item", 3.25)
+cashier.add_or_increment_quick_item("Manual item", 2)
+cashier.add_or_increment_quick_item("  manual   ITEM  ", 2)
+cashier.add_or_increment_quick_item("Manual item", 3)
 assert len(cashier.cart_lines) == 4, cashier.cart_lines
 assert cashier.cart_lines[2]["qty"] == 2, cashier.cart_lines
 
@@ -152,15 +152,15 @@ def press(parent, label):
 cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
 amount = next(w for w in descendants(cashier.cash_frame) if type(w) is tk.Entry)
-assert amount.get() == "23.75"
+assert amount.get() == "23"
 amount.delete(0, tk.END)
 amount.insert(0, "30")
 press(cashier.cash_frame, "Exact Cash")
-assert amount.get() == "23.75"
+assert amount.get() == "23"
 press(cashier.cash_frame, "Customer & Discounts")
 assert cashier._stage == "review"
 review = [cashier.review_tree.item(iid, "values") for iid in cashier.review_tree.get_children()]
-assert review[0][1] == "$4.50", review
+assert review[0][1] == "$9 / 2", review
 press(cashier.review_frame, "Order Discount")
 discount = ui.grab_current()
 entry = next(w for w in descendants(discount) if type(w) is tk.Entry)
@@ -170,7 +170,7 @@ press(discount, "Apply")
 cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
 amount = next(w for w in descendants(cashier.cash_frame) if type(w) is tk.Entry)
-assert amount.get() == f"{app.whole_money_round_up(23.75 * 0.9):.2f}"
+assert amount.get() == str(int(app.whole_money_round_up(23 * 0.9)))
 press(cashier.cash_frame, "Customer & Discounts")
 press(cashier.review_frame, "Order Discount")
 discount = ui.grab_current()
@@ -186,13 +186,13 @@ assert not cashier.cart_lines, (cashier._stage, cashier._processing_sale, messag
 assert backend.find_product_by_barcode(legacy)["stock_qty"] == 0
 assert backend.find_product_by_barcode(other)["stock_qty"] == 0
 assert len(backend.list_quick_products()) == 2
-quick = backend.get_or_create_quick_product(" manual item ", 2.25)
+quick = backend.get_or_create_quick_product(" manual item ", 2)
 assert len(backend.list_quick_products()) == 2
-assert quick["sell_price"] == 2.25
+assert quick["sell_price"] == 2
 sales = backend.search_sales()
 assert len(sales) == 1, sales
 sale, items = backend.get_sale_receipt_data(sales[0]["id"])
-assert sale["total_amount"] == 23.75 and len(items) == 4, (dict(sale), items)
+assert sale["total_amount"] == 23 and len(items) == 4, (dict(sale), items)
 
 same_code = "9876543212345"
 with patch.object(cashier, "_prompt_quick_item", return_value={"name": "Scanned quick", "price": 8, "barcode": same_code}) as prompt:
@@ -215,47 +215,53 @@ search = next(w for w in find.master.winfo_children() if isinstance(w, ttk.Entry
 search.insert(0, other)
 find.invoke()
 selected, = results.selection()
-assert results.item(selected, "values")[3:] == ("$5.60", other)
+assert results.item(selected, "values")[3:] == ("$6", other)
 next(w for w in widgets if isinstance(w, tk.Button) and w.cget("text") == "Save & Turn On").invoke()
 assert backend.get_seasonal_sale_enabled()
 assert backend.get_seasonal_sales_map()[other] == {"type": "percent", "pct": 20}
 assert backend.get_seasonal_sales_map()[legacy] == {"type": "price", "price": 4.50}
 manager.destroy()
 scan(other)
-assert cashier.cart_lines[-1]["line_total"] == 5.60
+assert cashier.cart_lines[-1]["line_total"] == 6
+scan("2*")
+scan(other)
+assert cashier.cart_lines[-1]["line_total"] == 17
 
 cashier.cart_lines.clear()
 backend.set_seasonal_sale_enabled(False)
 backend.adjust_stock(backend.find_product_by_barcode(legacy)["id"], 2)
 backend.adjust_stock(backend.find_product_by_barcode(other)["id"], 5)
+third = "1999876543210"
+backend.add_product("Bundle partner", sell_price=4, stock_qty=3, barcode=third)
 app._offer_definition_window(ui, "catalog_groups")
 merge = ui.grab_current()
 widgets = list(descendants(merge))
 entries = [w for w in widgets if isinstance(w, ttk.Entry)]
 group_name, group_price, primary_barcode, group_search = entries
 group_name.insert(0, "6602")
-group_price.insert(0, "6.50")
+group_price.insert(0, "7")
 primary_barcode.insert(0, "6602")
-add = next(w for w in widgets if isinstance(w, tk.Button) and w.cget("text") == "Add")
-for code in (legacy, other):
-    group_search.insert(0, code)
-    add.invoke()
+results = next(w for w in widgets if isinstance(w, ttk.Treeview) and "stock" in w["columns"])
+assert set(results.get_children()) == {legacy, other}
+group_search.insert(0, legacy)
+assert set(results.get_children()) == {legacy, other}
+results.selection_set(legacy)
+press(merge, "Add Same Name")
 next(w for w in widgets if isinstance(w, tk.Button) and w.cget("text") == "Save Group").invoke()
 assert len(backend.get_saved_offer_definitions("catalog_groups")) == 1
 merge.destroy()
 scan(legacy)
 scan("6602")
-assert [(line["barcode"], line["qty"], line["price"]) for line in cashier.cart_lines] == [("6602", 2, 6.5)]
+assert [(line["barcode"], line["qty"], line["price"]) for line in cashier.cart_lines] == [("6602", 2, 7)]
 
-third = "1999876543210"
-backend.add_product("Bundle partner", sell_price=4, stock_qty=3, barcode=third)
 backend.set_bundle_offers_enabled(False)
 backend.save_offer_definition("mixed_bundle_offers", "test-mix", {
     "name": "Mixed set", "price": 13, "items": {other: 1, third: 2},
 })
 scan("2*")
 scan(third)
-assert sum(line["line_total"] for line in cashier.cart_lines) == 19.50
+assert sum(line["line_total"] for line in cashier.cart_lines) == 20
+assert all(float(line["line_total"]).is_integer() for line in cashier.cart_lines)
 cashier.checkout_customer = backend.upsert_customer("+96170123456", "Test Customer")
 cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
@@ -281,30 +287,30 @@ assert cashier.cart_lines[0]["name"] == "Catalog item"
 accounts.query.insert(0, "Test Customer")
 accounts.refresh()
 uid, = accounts.table.get_children()
-assert accounts.table.item(uid, "values")[-1] == "$14.50"
+assert accounts.table.item(uid, "values")[-1] == "$15"
 accounts.table.selection_set(uid)
 accounts._select_account(None)
-accounts.amount.set("4.50")
+accounts.amount.set("5")
 accounts.method.set("Whish")
 accounts.pay.invoke()
-assert accounts.table.item(uid, "values")[-1] == "$10.00"
+assert accounts.table.item(uid, "values")[-1] == "$10"
 assert accounts.amount.get() == ""
 accounts.amount.set("10")
 accounts.method.set("Cash")
 accounts.pay.invoke()
 assert not accounts.table.get_children()
-assert "Remaining balance $0.00" in accounts.status.get(), accounts.status.get()
+assert "Remaining balance $0" in accounts.status.get(), accounts.status.get()
 assert len(accounts.history.get_children()) == 3
 assert accounts.undo.cget("state") == "normal"
 accounts.undo.invoke()
 assert "Payment undone." in accounts.status.get(), accounts.status.get()
-assert accounts.table.item(uid, "values")[-1] == "$10.00"
+assert accounts.table.item(uid, "values")[-1] == "$10"
 assert len(accounts.history.get_children()) == 4
 accounts.amount.set("10")
 accounts.pay.invoke()
 accounts.settled.set(True)
 accounts.refresh()
-assert accounts.table.item(uid, "values")[-1] == "$0.00"
+assert accounts.table.item(uid, "values")[-1] == "$0"
 press(accounts, "Back to Register")
 assert not accounts.winfo_manager()
 assert cashier._stage == "cash" and cashier.cash_frame is payment_panel
@@ -314,6 +320,23 @@ assert not cashier.cart_lines
 assert backend.find_product_by_barcode(same_code)["category"] == "General"
 assert [row["barcode"] for row in backend.list_products("Catalog item")] == [same_code]
 assert not backend.list_products("Manual item")
+stock_code = "8888888888881"
+backend.add_product("Restock example", sell_price=5, stock_qty=0, barcode=stock_code)
+backend.add_product("Restock example", sell_price=7, stock_qty=0, barcode="8888888888882")
+scan(stock_code)
+scan(stock_code)
+cashier.primary_action_btn.invoke()
+cashier.primary_action_btn.invoke()
+assert not cashier.cart_lines
+assert backend.find_product_by_barcode(stock_code)["stock_qty"] == -2
+products = ui._get_page("ProductsPage")
+products.name_e.insert(0, "Restock example")
+products.price_e.insert(0, "5")
+products.stock_e.insert(0, "3")
+press(products, "Add Stock to Existing Product")
+assert backend.find_product_by_barcode(stock_code)["stock_qty"] == 1
+assert backend.find_product_by_barcode("8888888888882")["stock_qty"] == 0
+assert len(backend.list_products("Restock example")) == 2
 ui.destroy()
 backend.stop_backend()
 '''

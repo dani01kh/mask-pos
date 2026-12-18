@@ -58,6 +58,23 @@ const post = (db, body) => worker.fetch(new Request('https://test.invalid/rest/v
   method: 'POST', headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' }, body: JSON.stringify(body),
 }), { DB: db, POS_API_TOKEN: 'test-token' });
 
+test('product synchronization preserves negative stock', async () => {
+  const db = new D1();
+  try {
+    const health = await worker.fetch(new Request('https://test.invalid/health'), { DB: db, POS_API_TOKEN: 'test-token' });
+    assert.equal((await health.json()).negative_stock, true);
+    const barcode = '1234567890128';
+    for (const [id, stock] of [['create', 0], ['sale', -2], ['restock', -1]]) {
+      const response = await post(db, {
+        event_id: id, device_id: 'register-1', event_type: 'update', entity_type: 'product', entity_id: barcode,
+        payload: { barcode, name: 'Item', sell_price: 5, stock_qty: stock },
+      });
+      assert.equal(response.status, 201, await response.text());
+      assert.equal(db.sqlite.prepare('SELECT stock_qty FROM products WHERE barcode=?').get(barcode).stock_qty, stock);
+    }
+  } finally { db.sqlite.close(); }
+});
+
 test('bounded event cursor uses index and preserves timestamp ties', async () => {
   const db = new D1();
   try {

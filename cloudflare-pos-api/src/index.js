@@ -177,7 +177,7 @@ async function upsertProduct(db, raw, event = null) {
   if (!barcode) return;
   const category = text(p.category).trim();
   let deleted = integer(p.is_deleted, 0);
-  const stock = Math.max(0, integer(p.stock_qty, 0));
+  const stock = integer(p.stock_qty, 0);
   if (category.toLowerCase() === "quick" && stock <= 0) deleted = 1;
   await db.prepare(`
     INSERT INTO products (
@@ -258,7 +258,7 @@ async function productIdForLine(db, event, line) {
 
 async function adjustProductStock(db, productId, delta) {
   if (!productId || !delta) return;
-  await db.prepare("UPDATE products SET stock_qty = MAX(0, stock_qty + ?) WHERE id = ?").bind(integer(delta), productId).run();
+  await db.prepare("UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?").bind(integer(delta), productId).run();
 }
 
 async function closeStaleOpenShifts(db, event, localId, openedAt) {
@@ -770,7 +770,7 @@ export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: JSON_HEADERS });
     const url = new URL(request.url);
-    if (url.pathname === "/health") return response({ ok: true, service: "maskpos-cloud-api", sync_protocol: 2 });
+    if (url.pathname === "/health") return response({ ok: true, service: "maskpos-cloud-api", sync_protocol: 2, negative_stock: true });
 
     const auth = request.headers.get("authorization") || "";
     if (!env.POS_API_TOKEN || auth !== `Bearer ${env.POS_API_TOKEN}`) return response({ error: "Unauthorized" }, 401);

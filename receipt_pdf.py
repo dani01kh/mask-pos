@@ -18,6 +18,7 @@ from reportlab.graphics.barcode.qr import QrCodeWidget
 from reportlab.graphics.shapes import Drawing
 
 from backend import get_receipt_social_links, get_store_subtitle, receipt_social_caption
+from money import format_amount
 from return_policy import return_policy_receipt_lines
 
 
@@ -123,7 +124,7 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     paper_w = 80 * mm
     line_h = 5.0 * mm
     social_links = get_receipt_social_links()
-    qr_size = 26 * mm
+    qr_size = 24 * mm
 
     item_rows = []
     subtotal = 0.0
@@ -195,7 +196,7 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     TOP_SAFE = 8 * mm
     footer_height = footer_lines * line_h + 32 * mm
     if social_links:
-        footer_height += qr_size + 9 * mm
+        footer_height += line_h + len(social_links) * (qr_size + 12 * mm)
     estimated_height = TOP_SAFE + (header_lines + item_lines) * line_h + footer_height + 8 * mm
     paper_h = max(140 * mm, min(800 * mm, estimated_height))
 
@@ -245,12 +246,14 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
         draw_left(name_lines[0], bold=True, size=10)
         if len(name_lines) > 1:
             draw_left(name_lines[1], bold=False, size=10)
+        if abs(effective_unit - round(effective_unit)) < 0.000001:
+            drawn_price = f"{qty} x {format_amount(effective_unit)} = {format_amount(lt)}"
+        else:
+            drawn_price = f"{qty} items = {format_amount(lt)}"
+        draw_left(drawn_price, size=10)
         if original_price - effective_unit > 0.005:
             pct = (original_price - effective_unit) / original_price * 100 if original_price > 0 else 0
-            draw_left(f"{qty} x ${effective_unit:.2f} = ${lt:.2f}", size=10)
-            draw_left(f"  DISCOUNT: was ${original_price:.2f}  (-${original_price - effective_unit:.2f}, {pct:.0f}%)", size=9)
-        else:
-            draw_left(f"{qty} x ${price:.2f} = ${lt:.2f}", size=10)
+            draw_left(f"  Was {format_amount(original_price)} each ({pct:.0f}% off)", size=9)
 
         if y < 40 * mm:
             c.showPage()
@@ -261,24 +264,24 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
         y = paper_h - TOP_SAFE
 
     draw_left("-" * 42, size=10)
-    draw_right(f"SUBTOTAL: ${pre_subtotal:.2f}", size=11)
+    draw_right(f"SUBTOTAL: {format_amount(pre_subtotal)}", size=11)
     if other_discount > 0.009:
-        draw_right(f"DISCOUNT: -${other_discount:.2f}", size=11)
+        draw_right(f"DISCOUNT: -{format_amount(other_discount)}", size=11)
     if loyalty_discount > 0.009:
         loyalty_pct = float(_row_get(sale, "loyalty_discount_pct", 0.0) or 0.0)
-        draw_right(f"LOYALTY ({loyalty_pct:g}%): -${loyalty_discount:.2f}", size=11)
+        draw_right(f"LOYALTY ({loyalty_pct:g}%): -{format_amount(loyalty_discount)}", size=11)
     if points_discount > 0.009:
-        draw_right(f"POINTS REWARD: -${points_discount:.2f}", size=11)
+        draw_right(f"POINTS REWARD: -{format_amount(points_discount)}", size=11)
     if credit_amt > 0.009:
-        draw_right(f"EXCHANGE CREDIT: -${credit_amt:.2f}", size=11)
-    draw_right(f"TOTAL: ${total_due:.2f}", bold=True, size=13)
+        draw_right(f"EXCHANGE CREDIT: -{format_amount(credit_amt)}", size=11)
+    draw_right(f"TOTAL: {format_amount(total_due)}", bold=True, size=13)
     if partial_payment:
         paid = _note_float(_row_get(sale, "notes", ""), "BALANCE_INITIAL")
-        draw_right(f"FIRST PAYMENT: ${paid:.2f}", size=11)
-        draw_right(f"BALANCE AT SALE: ${max(0, total_due - paid):.2f}", size=11)
+        draw_right(f"FIRST PAYMENT: {format_amount(paid)}", size=11)
+        draw_right(f"BALANCE AT SALE: {format_amount(max(0, total_due - paid))}", size=11)
     if len(payment_breakdown) > 1:
         for label, amount in payment_breakdown:
-            draw_right(f"{label.upper()}: ${amount:.2f}", size=10)
+            draw_right(f"{label.upper()}: {format_amount(amount)}", size=10)
     if wheel_prize:
         draw_left("")
         draw_center(f"Wheel prize: {wheel_prize}", bold=True, size=10)
@@ -314,23 +317,23 @@ def create_temp_receipt_pdf(shop_name: str, sale, items) -> Path:
     draw_center("Thank you!", size=11)
 
     if social_links:
-        qr_y = y - qr_size - 2 * mm
-        column_width = (paper_w - 2 * left) / len(social_links)
-        for index, (platform, url) in enumerate(social_links.items()):
-            qr_center = left + column_width * (index + 0.5)
+        draw_center("Follow us", bold=True, size=9)
+        for platform, url in social_links.items():
+            qr_y = y - qr_size - 2 * mm
             graphic = Drawing(qr_size, qr_size)
             graphic.add(QrCodeWidget(url, barWidth=qr_size, barHeight=qr_size, barBorder=4, barLevel="M"))
-            renderPDF.draw(graphic, c, qr_center - qr_size / 2, qr_y)
+            renderPDF.draw(graphic, c, center - qr_size / 2, qr_y)
 
             caption, handle = receipt_social_caption(platform, url)
-            c.setFont("Helvetica-Bold", 8 if len(social_links) > 1 else 9)
-            c.drawCentredString(qr_center, qr_y - 2 * mm, caption)
+            c.setFont("Helvetica-Bold", 9)
+            c.drawCentredString(center, qr_y - 2 * mm, caption)
             if handle:
                 width_at_9 = c.stringWidth(handle, "Helvetica", 9)
-                c.setFont("Helvetica", min(9, 9 * (column_width - 2 * mm) / width_at_9))
-                c.drawCentredString(qr_center, qr_y - 6 * mm, handle)
-            c.linkURL(url, (qr_center - column_width / 2, qr_y - 7 * mm,
-                            qr_center + column_width / 2, qr_y + qr_size), thickness=0)
+                c.setFont("Helvetica", min(9, 9 * (26 * mm) / width_at_9))
+                c.drawCentredString(center, qr_y - 6 * mm, handle)
+            c.linkURL(url, (center - qr_size / 2, qr_y - 7 * mm,
+                            center + qr_size / 2, qr_y + qr_size), thickness=0)
+            y = qr_y - 10 * mm
 
     c.save()
     return pdf_path
@@ -497,9 +500,9 @@ def create_bon_receipt_pdf(shop_name: str, bon) -> Path:
     draw_center("STORE CREDIT BON", bold=True, size=14)
     draw_center(code, bold=True, size=11)
     draw_left("-" * 42, size=10)
-    draw_center(f"VALUE: ${amount:.2f}", bold=True, size=18)
+    draw_center(f"VALUE: {format_amount(amount)}", bold=True, size=18)
     if abs(original_amount - amount) > 0.005:
-        draw_center(f"Original: ${original_amount:.2f}", size=10)
+        draw_center(f"Original: {format_amount(original_amount)}", size=10)
     draw_left("")
     draw_left(f"Date: {created_at}", size=10)
     if receipt_code:
@@ -646,7 +649,7 @@ def create_weekly_selection_receipt_pdf(shop_name: str, rows, title: str = "Week
 
         _ensure_space(24 * mm)
         left_text = f"{printed_time}".strip()
-        right_text = f"${amount:.2f}"
+        right_text = f"{format_amount(amount)}"
         dots = "." * max(1, 34 - len(left_text) - len(right_text))
         draw_left(f"{left_text}{dots}{right_text}", size=10)
         draw_left(f"Receipt #{receipt_code}", size=9)
@@ -670,7 +673,7 @@ def create_weekly_selection_receipt_pdf(shop_name: str, rows, title: str = "Week
             _ensure_space(18 * mm)
 
     draw_left("-" * 42, size=10)
-    draw_right(f"TOTAL: ${total:.2f}", bold=True, size=12)
+    draw_right(f"TOTAL: {format_amount(total)}", bold=True, size=12)
     draw_left("")
     draw_center("Custom print-only receipt", size=9)
     draw_center("Does not change saved sales", size=9)
@@ -795,14 +798,14 @@ def create_warehouse_locations_pdf(shop_name: str, items, title: str = "Warehous
             price = 0.0
         total += price
 
-        draw_pair(f"{index}. {name[:26]}", f"${price:.2f}", bold=True, size=9)
+        draw_pair(f"{index}. {name[:26]}", f"{format_amount(price)}", bold=True, size=9)
         draw_location_box(location)
         if barcode:
             draw_wrapped("Barcode", barcode)
         draw_left("-" * 42, size=8)
 
     draw_pair("Items", str(len(selected)), bold=True, size=9)
-    draw_pair("Price total", f"${total:.2f}", bold=True, size=9)
+    draw_pair("Price total", f"{format_amount(total)}", bold=True, size=9)
     draw_center("Warehouse copy", size=8)
     c.save()
     return pdf_path

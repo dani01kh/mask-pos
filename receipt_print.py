@@ -2,6 +2,7 @@ import win32print
 from reportlab.graphics.barcode.qrencoder import QRCode, QRErrorCorrectLevel
 
 from backend import get_receipt_social_links, get_store_subtitle, receipt_social_caption
+from money import format_amount
 from return_policy import return_policy_receipt_lines
 
 
@@ -156,7 +157,7 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
         total_calc += line_total
         # format: NAME xQTY ..... $TOTAL
         left = f"{name} x{qty}"
-        right = f"${line_total:.2f}"
+        right = f"{format_amount(line_total)}"
         dots = "." * max(1, 32 - len(left) - len(right))
         lines.append(f"{left}{dots}{right}")
 
@@ -187,24 +188,24 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
         points_discount = 0.0
     other_discount = max(0.0, round(discount_amt - loyalty_discount - points_discount, 2))
     if other_discount > 0.009 or loyalty_discount > 0.009 or points_discount > 0.009:
-        lines.append(f"SUBTOTAL: ${pre_subtotal:.2f}")
+        lines.append(f"SUBTOTAL: {format_amount(pre_subtotal)}")
     if other_discount > 0.009:
-        lines.append(f"DISCOUNT: -${other_discount:.2f}")
+        lines.append(f"DISCOUNT: -{format_amount(other_discount)}")
     if loyalty_discount > 0.009:
-        lines.append(f"LOYALTY ({float(sale.get('loyalty_discount_pct', 0) or 0):g}%): -${loyalty_discount:.2f}")
+        lines.append(f"LOYALTY ({float(sale.get('loyalty_discount_pct', 0) or 0):g}%): -{format_amount(loyalty_discount)}")
     if points_discount > 0.009:
-        lines.append(f"POINTS REWARD: -${points_discount:.2f}")
+        lines.append(f"POINTS REWARD: -{format_amount(points_discount)}")
     if credit_amt > 0.009:
-        lines.append(f"EXCHANGE CREDIT: -${credit_amt:.2f}")
-    lines.append(f"TOTAL: ${sale_total:.2f}")
+        lines.append(f"EXCHANGE CREDIT: -{format_amount(credit_amt)}")
+    lines.append(f"TOTAL: {format_amount(sale_total)}")
     if str(sale.get("payment_method", "")).upper() == "PARTIAL":
         paid = _note_float(sale.get("notes", ""), "BALANCE_INITIAL")
-        lines.append(f"FIRST PAYMENT: ${paid:.2f}")
-        lines.append(f"BALANCE AT SALE: ${max(0, sale_total - paid):.2f}")
+        lines.append(f"FIRST PAYMENT: {format_amount(paid)}")
+        lines.append(f"BALANCE AT SALE: {format_amount(max(0, sale_total - paid))}")
     payment_breakdown = _payment_breakdown(sale)
     if len(payment_breakdown) > 1:
         for label, amount in payment_breakdown:
-            lines.append(f"{label}: ${amount:.2f}")
+            lines.append(f"{label}: {format_amount(amount)}")
     wheel_prize = _wheel_prize_for_sale(sale)
     if wheel_prize:
         lines.append("")
@@ -229,10 +230,11 @@ def print_receipt(printer_name: str, shop_name: str, sale, items):
     social_links = get_receipt_social_links()
     if social_links:
         data += b"\x1b\x61\x01"  # Center the QR codes and captions.
+        data += b"Follow us\r\n"
         for platform, url in social_links.items():
             caption, handle = receipt_social_caption(platform, url)
             text_lines = [caption, handle] if handle else [caption]
-            data += _qr_raster(url) + "\r\n".join(text_lines).encode("ascii") + b"\r\n\r\n"
+            data += _qr_raster(url) + b"\r\n" + "\r\n".join(text_lines).encode("ascii") + b"\r\n\r\n"
         data += b"\x1b\x61\x00\r\n"
 
     hPrinter = win32print.OpenPrinter(printer_name)

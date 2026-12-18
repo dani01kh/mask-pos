@@ -642,7 +642,7 @@ def _product_payload_for_cloud(payload: dict) -> dict:
     if not barcode:
         return {}
     category = str(payload.get("category") or "").strip()
-    stock_qty = max(0, int(payload.get("stock_qty") or 0))
+    stock_qty = int(payload.get("stock_qty") or 0)
     is_deleted = int(payload.get("is_deleted") or 0)
 
     out = {
@@ -1349,7 +1349,7 @@ def _apply_product_event(db_path: Path, event: dict, payload: dict) -> str:
 
         if event_type == "adjust_stock" and row and payload.get("stock_qty") in (None, ""):
             cur.execute(
-                "UPDATE products SET stock_qty = MAX(0, stock_qty + ?), is_deleted = 0 WHERE id = ?",
+                "UPDATE products SET stock_qty = stock_qty + ?, is_deleted = 0 WHERE id = ?",
                 (int(payload.get("delta_qty") or 0), int(row["id"])),
             )
             return finish("adjusted stock")
@@ -1359,7 +1359,7 @@ def _apply_product_event(db_path: Path, event: dict, payload: dict) -> str:
         brand = str(payload.get("brand") or (row["brand"] if row else "") or "").strip()
         location = str(payload.get("location") if payload.get("location") is not None else (row["location"] if row and "location" in row.keys() else "")).strip()
         sell_price = float(payload.get("sell_price") if payload.get("sell_price") is not None else (row["sell_price"] if row else 0))
-        stock_qty = max(0, int(payload.get("stock_qty") if payload.get("stock_qty") is not None else (row["stock_qty"] if row else 0)))
+        stock_qty = int(payload.get("stock_qty") if payload.get("stock_qty") is not None else (row["stock_qty"] if row else 0))
         low_stock_level = int(payload.get("low_stock_level") if payload.get("low_stock_level") is not None else (row["low_stock_level"] if row else 0))
         cost_price = max(0.0, float(payload.get("cost_price") if payload.get("cost_price") is not None else (row["cost_price"] if row and "cost_price" in row.keys() else 0)))
         supplier = str(payload.get("supplier") if payload.get("supplier") is not None else (row["supplier"] if row and "supplier" in row.keys() else "")).strip()
@@ -1409,7 +1409,7 @@ def _apply_sale_stock_event(db_path: Path, payload: dict) -> str:
             row = _row_by_barcode(cur, barcode)
             if not row:
                 continue
-            cur.execute("UPDATE products SET stock_qty = MAX(0, stock_qty - ?) WHERE id = ?", (qty, int(row["id"])))
+            cur.execute("UPDATE products SET stock_qty = stock_qty - ? WHERE id = ?", (qty, int(row["id"])))
             changed += 1
         conn.commit()
         return f"applied sale stock lines={changed}"

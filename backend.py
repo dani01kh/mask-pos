@@ -1241,7 +1241,7 @@ def get_receipt_social_links() -> dict[str, str]:
 
 
 def receipt_social_caption(platform: str, url: str) -> tuple[str, str]:
-    caption = f"Follow us on {platform}"
+    caption = platform
     parsed = urlsplit(url)
     profile = parsed.path.strip("/")
     handle = f"@{profile}" if not parsed.query and re.fullmatch(r"[A-Za-z0-9_.]{1,30}", profile) else ""

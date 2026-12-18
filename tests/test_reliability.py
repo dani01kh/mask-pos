@@ -204,6 +204,18 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(product["cost_price"], 1)
         self.assertEqual(self.count("inventory_action_history"), 1)
 
+    def test_cloud_product_sync_preserves_negative_stock(self):
+        barcode = "1234567890128"
+        database = Path(logic.DB_PATH)
+        sync._apply_product_event(database, {"entity_type": "product", "event_type": "update", "entity_id": barcode},
+                                  {"barcode": barcode, "stock_qty": -2})
+        self.assertEqual(logic.find_product_by_barcode(barcode)["stock_qty"], -2)
+        sync._apply_product_event(database, {"entity_type": "product", "event_type": "adjust_stock", "entity_id": barcode},
+                                  {"barcode": barcode, "delta_qty": 1})
+        self.assertEqual(logic.find_product_by_barcode(barcode)["stock_qty"], -1)
+        sync._apply_sale_stock_event(database, {"cart_lines": [{"barcode": barcode, "qty": 2}]})
+        self.assertEqual(logic.find_product_by_barcode(barcode)["stock_qty"], -3)
+
     def test_failed_receiving_rolls_back_stock_price_and_history(self):
         import inventory_tools
         with patch.object(inventory_tools, "record_action", side_effect=RuntimeError("audit unavailable")):
@@ -419,6 +431,14 @@ class ReliabilityTests(unittest.TestCase):
         sale, lines = logic.get_sale_receipt_data(sale_id)
         self.assertEqual(len(lines), 2)
         self.assertEqual(sum(line["line_total"] for line in lines), 42.5)
+        cart[0].update(qty=40, line_total=170)
+        sale_id = backend.create_sale(cart, request_id="group-negative-stock")
+        stocks = [logic.find_product_by_barcode(code)["stock_qty"] for code in (first, second)]
+        self.assertEqual(sum(stocks), -3)
+        self.assertTrue(all(stock <= 0 for stock in stocks))
+        sale, lines = logic.get_sale_receipt_data(sale_id)
+        self.assertEqual(sale["total_amount"], 170)
+        self.assertTrue(all(float(line["line_total"]).is_integer() for line in lines))
 
     def test_partial_payments_and_a_return_reconcile_on_the_customer_receipt(self):
         sale_id = backend.create_sale(
@@ -610,14 +630,14 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(self.count("sales"), 1)
         self.assertEqual(logic.list_products()[0]["stock_qty"], 18)
 
-    def test_two_terminals_cannot_sell_the_same_last_unit(self):
+    def test_two_terminals_can_sell_and_stock_goes_negative(self):
         logic.adjust_stock(self.product, -19)
         line = {**self.cart()[0], "qty": 1, "line_total": 2.5}
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda number: self.post("/sales/create", {"cart_lines": [line], "request_id": f"last-unit-{number}"}), range(2)))
-        self.assertEqual(sorted(result.status_code for result in results), [200, 400])
-        self.assertEqual(self.count("sales"), 1)
-        self.assertEqual(logic.list_products()[0]["stock_qty"], 0)
+        self.assertEqual(sorted(result.status_code for result in results), [200, 200])
+        self.assertEqual(self.count("sales"), 2)
+        self.assertEqual(logic.list_products()[0]["stock_qty"], -1)
 
     def test_partial_returns_reconcile_exactly_then_void_restores_stock_once(self):
         line = {**self.cart()[0], "qty": 3, "line_total": 5}

@@ -16,7 +16,7 @@ import uuid
 from collections import Counter
 from pathlib import Path
 from datetime import datetime, date, timedelta  # must be before _save_pending_exchange_credit
-from money import amount as money_amount, allocate_discount, decimal_amount
+from money import amount as money_amount, allocate_discount, decimal_amount, format_amount, whole_amount
 from pos_offers import barcode_groups, mixed_bundle_discounts
 
 _SINGLE_INSTANCE_HANDLE = None
@@ -323,7 +323,7 @@ from backend import (
     cloud_sync_status,
     cloud_sync_now,
     connection_role, is_connected, last_ok_age_seconds, stop_backend,
-    add_product, find_product_by_barcode, find_product_by_barcode_any, adjust_stock,
+    add_product, find_product_by_barcode, find_product_by_barcode_any, adjust_stock, receive_stock,
     list_products, update_product, update_product_details, list_inventory_movements,
     list_quick_products, update_product_barcode, restore_product,
     create_sale, get_sale_receipt_data,
@@ -648,9 +648,31 @@ def open_and_print_in_thread(pdf_path: str, callback):
 
 def money(x) -> str:
     try:
-        return f"${float(x):.2f}"
+        return format_amount(x)
     except Exception:
-        return "$0.00"
+        return "$0"
+
+
+def sale_price(value) -> float:
+    value = decimal_amount(value)
+    if value < 0 or value != value.to_integral_value():
+        raise ValueError("Enter a non-negative whole dollar price.")
+    return float(value)
+
+
+def stock_quantity(value) -> int:
+    value = decimal_amount(value)
+    if value != value.to_integral_value():
+        raise ValueError("Enter a whole number of units.")
+    return int(value)
+
+
+def sale_unit_label(total, qty):
+    qty = max(1, int(qty))
+    unit = decimal_amount(total) / qty
+    if unit == unit.to_integral_value():
+        return money(unit)
+    return f"{money(total)} / {qty}"
 
 
 def gift_receipt_item_name(value) -> str:
@@ -681,7 +703,8 @@ def money_round_up(x) -> float:
 
 def whole_money_round_up(x) -> float:
     try:
-        return float(math.ceil(max(0.0, float(x)) - 1e-9))
+        # The register's existing discount rule rounds the charged line up to a dollar.
+        return whole_amount(max(0, decimal_amount(x).quantize(decimal_amount("0.000000001"))))
     except Exception:
         return 0.0
 
@@ -689,7 +712,7 @@ def whole_money_round_up(x) -> float:
 def seasonal_unit_price(regular_price, offer) -> float:
     if offer["type"] == "price":
         return money_amount(offer["price"])
-    return money_amount(decimal_amount(regular_price) * (1 - decimal_amount(offer["pct"]) / 100))
+    return float(decimal_amount(regular_price) * (1 - decimal_amount(offer["pct"]) / 100))
 
 
 def catalog_name_key(name) -> str:
@@ -3607,11 +3630,11 @@ class CashierPage(tk.Frame):
             code = barcode.get().strip()
             item_name = " ".join(name.get().split())
             try:
-                item_price = money_amount(price.get().strip())
+                item_price = sale_price(price.get().strip())
                 if item_price < 0:
                     raise ValueError()
             except ValueError:
-                messagebox.showerror("Quick item", "Enter a valid price.", parent=win)
+                messagebox.showerror("Quick item", "Enter a whole dollar price.", parent=win)
                 price_entry.focus_set()
                 return
             if code and (not re.fullmatch(r"[0-9]{1,13}", code) or not item_name):
@@ -3880,7 +3903,7 @@ class CashierPage(tk.Frame):
             disc = 0.0
         disc = max(0.0, min(100.0, disc))
         line["discount_pct"] = disc
-        line_total = money_amount(decimal_amount(price) * qty * (1 - decimal_amount(disc) / 100))
+        line_total = whole_money_round_up(decimal_amount(price) * qty * (1 - decimal_amount(disc) / 100))
 
         if line.get("sale_applied"):
             # Older held carts stored only the percent for a percentage offer.
@@ -3888,7 +3911,7 @@ class CashierPage(tk.Frame):
             if not sale_unit and line.get("sale_kind") != "price":
                 sale_unit = seasonal_unit_price(price, {"type": "percent", "pct": disc})
             if sale_unit is not None and 0 <= sale_unit < price:
-                line_total = money_amount(decimal_amount(sale_unit) * qty)
+                line_total = whole_money_round_up(decimal_amount(sale_unit) * qty)
 
         if line.get("bundle_offer_applied"):
             offer = {"qty": line.get("bundle_offer_qty"), "price": line.get("bundle_offer_price")}
@@ -3979,9 +4002,11 @@ class CashierPage(tk.Frame):
 
         def apply():
             try:
-                new_price = float(price_e.get().strip() or "0")
+                new_price = float(decimal_amount(price_e.get().strip() or "0"))
+                if new_price != float(line.get("price") or 0):
+                    new_price = sale_price(new_price)
             except Exception:
-                messagebox.showerror("Invalid", "Unit price must be a number.")
+                messagebox.showerror("Invalid", "Enter a whole dollar selling price.")
                 return
             if new_price < 0:
                 new_price = 0.0
@@ -4075,7 +4100,7 @@ class CashierPage(tk.Frame):
             self._picker_rows[iid] = (members[0], (key, group))
             tree.insert("", tk.END, iid=iid, values=(
                 group["primary_barcode"], group["name"], money(group["price"]),
-                sum(max(0, int(row["stock_qty"] or 0)) for row in members),
+                sum(int(row["stock_qty"] or 0) for row in members),
             ))
         if query and len(self._picker_rows) == 1:
             iid = next(iter(self._picker_rows))
@@ -4146,16 +4171,15 @@ class CashierPage(tk.Frame):
 
             qty = max(1, int(line.get("qty") or 1))
             original_unit = float(line.get("original_price", line.get("price", 0)) or 0.0)
-            final_unit = float(line.get("line_total") or 0.0) / qty
-            unit_discount = max(0.0, original_unit - final_unit)
-            is_discounted = unit_discount > 0.005
+            total_discount = max(0.0, whole_money_round_up(original_unit * qty) - float(line.get("line_total") or 0))
+            is_discounted = total_discount > 0.005
             item_text = str(line.get("name", ""))
             if names[catalog_name_key(item_text)] > 1 and line.get("barcode"):
                 item_text += f" [{line['barcode']}]"
             if is_discounted:
-                effective_pct = (unit_discount / original_unit * 100.0) if original_unit > 0 else 0.0
+                effective_pct = (total_discount / (original_unit * qty) * 100.0) if original_unit > 0 else 0.0
                 item_text += f"  [was {money(original_unit)}]"
-                disc_text = f"-{money(unit_discount)} ({effective_pct:.0f}%)"
+                disc_text = f"-{money(total_discount)} ({effective_pct:.0f}%)"
             if line.get("mixed_bundle_names"):
                 disc_text = "Bundle"
                 item_text += " ? " + ", ".join(line["mixed_bundle_names"])
@@ -4163,7 +4187,7 @@ class CashierPage(tk.Frame):
             tags = (tag, "discounted") if is_discounted else (tag,)
             self.tree.insert("", tk.END, tags=tags, values=(
                 item_text,
-                money(final_unit),
+                sale_unit_label(line.get("line_total", 0), qty),
                 int(line.get("qty") or 0),
                 disc_text,
                 money(float(line.get("line_total") or 0)),
@@ -4213,7 +4237,7 @@ class CashierPage(tk.Frame):
         offer_qty = int(offer.get("qty") or 0)
         if offer_qty < 2 or qty < offer_qty or not offer.get("price"):
             return None
-        return money_amount(decimal_amount(offer["price"]) * qty / offer_qty)
+        return whole_money_round_up(decimal_amount(offer["price"]) * qty / offer_qty)
 
     def _apply_auto_offers_to_cart(self):
         sale_map, bundle_map, mixed, groups = get_register_prices()
@@ -4251,9 +4275,9 @@ class CashierPage(tk.Frame):
             bundle_options = [bundle_map[code] for code in set(aliases)
                               if code in bundle_map and self._bundle_offer_total(qty, bundle_map[code]) is not None]
             bundle_offer = min(bundle_options, key=lambda offer: self._bundle_offer_total(qty, offer), default={})
-            regular_total = money_amount(decimal_amount(price) * qty)
+            regular_total = whole_money_round_up(decimal_amount(price) * qty)
             sale_unit = seasonal_unit_price(price, sale_offer) if sale_offer else None
-            sale_total = money_amount(decimal_amount(sale_unit) * qty) if sale_unit is not None else None
+            sale_total = whole_money_round_up(decimal_amount(sale_unit) * qty) if sale_unit is not None else None
             bundle_total = self._bundle_offer_total(qty, bundle_offer)
             use_bundle = bundle_total is not None and bundle_total < regular_total and (
                 sale_total is None or bundle_total <= sale_total
@@ -4285,7 +4309,7 @@ class CashierPage(tk.Frame):
                 pricing[key] = {**bundle, "items": items}
             for line in self.cart_lines:
                 self._recalc_line(line)
-            for line, (discount, names) in zip(self.cart_lines, mixed_bundle_discounts(self.cart_lines, pricing)):
+            for line, (discount, names) in zip(self.cart_lines, mixed_bundle_discounts(self.cart_lines, pricing, whole_dollars=True)):
                 line["mixed_bundle_discount"] = discount
                 line["mixed_bundle_names"] = names
 
@@ -4323,8 +4347,6 @@ class CashierPage(tk.Frame):
                     break
             if not row:
                 return f"{label}\nThe configured free item could not be found. Please ask a manager."
-            if int(row_get(row, "stock_qty") or 0) <= 0:
-                return f"{label}\nThe configured free item is out of stock. Please ask a manager."
             line = {
                 "product_id": int(row["id"]),
                 "barcode": str(row_get(row, "barcode") or barcode).strip(),
@@ -4360,7 +4382,7 @@ class CashierPage(tk.Frame):
                     product = find_product_by_barcode(candidate)
                     if product:
                         break
-                if not product or int(row_get(product, "stock_qty") or 0) <= 0:
+                if not product:
                     continue
             prizes.append(prize)
         if not prizes:
@@ -5120,7 +5142,7 @@ class CashierPage(tk.Frame):
 
         if apply_factor is not None:
             target_total = min(base_sum, whole_money_round_up(base_sum * apply_factor))
-            discounts = allocate_discount(base_totals, money_amount(base_sum - target_total))
+            discounts = allocate_discount(base_totals, money_amount(base_sum - target_total), whole_dollars=True)
             for line, discount in zip(sale_lines, discounts):
                 line["line_total"] = money_amount(decimal_amount(line["line_total"]) - decimal_amount(discount))
 
@@ -5136,14 +5158,10 @@ class CashierPage(tk.Frame):
             loyalty_target = whole_money_round_up(loyalty_base * (1.0 - loyalty_pct / 100.0))
             loyalty_target = max(0.0, min(loyalty_base, loyalty_target))
             self._checkout_loyalty_discount_amount = round(loyalty_base - loyalty_target, 2)
-            running = 0.0
             source = [float(x.get("line_total") or 0.0) for x in sale_lines]
-            for i, ln in enumerate(sale_lines):
-                if i == len(sale_lines) - 1:
-                    ln["line_total"] = round(max(0.0, loyalty_target - running), 2)
-                else:
-                    ln["line_total"] = round(loyalty_target * (source[i] / loyalty_base), 2)
-                    running += ln["line_total"]
+            shares = allocate_discount(source, self._checkout_loyalty_discount_amount, whole_dollars=True)
+            for line, share in zip(sale_lines, shares):
+                line["line_total"] = money_amount(decimal_amount(line["line_total"]) - decimal_amount(share))
 
         loyalty_state = getattr(self, "checkout_loyalty", None) or {}
         point_program = loyalty_state.get("program") or {}
@@ -5160,14 +5178,10 @@ class CashierPage(tk.Frame):
                 point_target = max(0.0, min(point_base, point_target))
                 self._checkout_points_redeemed = required
                 self._checkout_points_discount_amount = round(point_base - point_target, 2)
-                running = 0.0
                 source = [float(x.get("line_total") or 0.0) for x in sale_lines]
-                for i, ln in enumerate(sale_lines):
-                    if i == len(sale_lines) - 1:
-                        ln["line_total"] = round(max(0.0, point_target - running), 2)
-                    else:
-                        ln["line_total"] = round(point_target * (source[i] / point_base), 2)
-                        running += ln["line_total"]
+                shares = allocate_discount(source, self._checkout_points_discount_amount, whole_dollars=True)
+                for line, share in zip(sale_lines, shares):
+                    line["line_total"] = money_amount(decimal_amount(line["line_total"]) - decimal_amount(share))
         return sale_lines
 
     def _show_review_panel(self):
@@ -5383,7 +5397,7 @@ class CashierPage(tk.Frame):
                 tag = "odd" if idx % 2 else "even"
                 self.review_tree.insert("", tk.END, tags=(tag,), values=(
                     ln.get("name", ""),
-                    money(float(ln.get("line_total") or 0) / max(1, int(ln.get("qty") or 0))),
+                    sale_unit_label(ln.get("line_total", 0), ln.get("qty", 1)),
                     int(ln.get("qty") or 0),
                     disc_text,
                     money(float(ln.get("line_total") or 0)),
@@ -5478,7 +5492,7 @@ class CashierPage(tk.Frame):
             def apply():
                 mode = mode_var.get()
                 try:
-                    value = float(e.get().strip() or "0")
+                    value = sale_price(e.get().strip() or "0") if mode == "AMT" else float(e.get().strip() or "0")
                     if not math.isfinite(value):
                         raise ValueError()
                 except ValueError:
@@ -5674,13 +5688,13 @@ class CashierPage(tk.Frame):
         UI.style_entry(cash_e, bg=UI.SURFACE)
         cash_e.pack(side="left", ipady=6)
         try:
-            cash_e.insert(0, f"{due:.2f}")
+            cash_e.insert(0, money(due).lstrip("$"))
             cash_e.select_range(0, tk.END)
         except Exception:
             pass
         cash_e.focus()
 
-        change_var = tk.StringVar(value="Change: $0.00")
+        change_var = tk.StringVar(value="Change: $0")
         tk.Label(payment_fields, textvariable=change_var, font=("Segoe UI", 14, "bold"), bg=UI.CARD,
                  fg=UI.SUCCESS).pack(anchor="w", pady=(4, 6))
 
@@ -5701,7 +5715,7 @@ class CashierPage(tk.Frame):
             try:
                 cash_e.configure(state="normal")
                 cash_e.delete(0, tk.END)
-                cash_e.insert(0, f"{float(value or 0.0):.2f}")
+                cash_e.insert(0, money(value).lstrip("$"))
             except Exception:
                 pass
 
@@ -5738,7 +5752,7 @@ class CashierPage(tk.Frame):
                 except Exception:
                     pass
                 split_balance_var.set("")
-                change_var.set("Change: $0.00")
+                change_var.set("Change: $0")
                 return
             if pm == "CASH":
                 try:
@@ -5759,7 +5773,7 @@ class CashierPage(tk.Frame):
                     current = _entry_amount()
                     if current >= due - 0.005:
                         cash_e.delete(0, tk.END)
-                        cash_e.insert(0, "0.00")
+                        cash_e.insert(0, "0")
                     cash_e.focus_set()
                     cash_e.select_range(0, tk.END)
                 except Exception:
@@ -5769,13 +5783,13 @@ class CashierPage(tk.Frame):
             try:
                 cash_e.configure(state="normal")
                 cash_e.delete(0, tk.END)
-                cash_e.insert(0, f"{due:.2f}")
+                cash_e.insert(0, money(due).lstrip("$"))
                 cash_e.configure(state="disabled")
                 cash_lbl.configure(text=f"{'Whish' if pm == 'WHISH' else 'Credit Card'} amount")
             except Exception:
                 pass
             split_balance_var.set("")
-            change_var.set("Change: $0.00")
+            change_var.set("Change: $0")
 
         def calc_change(*_):
             pm = str(payment_method_var.get() or "CASH").upper()
@@ -5788,11 +5802,11 @@ class CashierPage(tk.Frame):
                 cash_part = max(0.0, _entry_amount())
                 balance = max(0.0, due - cash_part)
                 split_balance_var.set(f"{_split_label(pm)} portion: {money(balance)}")
-                change_var.set("Change: $0.00")
+                change_var.set("Change: $0")
                 return
             if pm != "CASH":
                 split_balance_var.set("")
-                change_var.set("Change: $0.00")
+                change_var.set("Change: $0")
                 return
             try:
                 cash = float(cash_e.get().strip() or "0")
@@ -6884,7 +6898,7 @@ class InventoryToolsPage(tk.Frame):
         suggested=int(row.get("clearance_discount",0) or 0)
         for pct in sorted({10,20,30,suggested}):
             if pct<=0: continue
-            sale=round(price*(1-pct/100.0),2); unit_profit=round(sale-cost,2); safe=(cost<=0 or sale>=cost)
+            sale=whole_money_round_up(price*(1-pct/100.0)); unit_profit=round(sale-cost,2); safe=(cost<=0 or sale>=cost)
             tree.insert("",tk.END,values=(f"{pct}%" + (" recommended" if pct==suggested else ""),money(sale),money(unit_profit),money(sale*stock),money(unit_profit*stock),"Above cost" if safe else "Below cost"))
         tree.pack(fill="both",expand=True,pady=(12,0)); GhostButton(card.inner,"Close",win.destroy).pack(anchor="e",pady=(10,0))
 
@@ -7458,6 +7472,7 @@ class ProductsPage(tk.Frame):
         tk.Label(row_stock, text="Stock qty", bg=UI.CARD, fg="#334155", width=16, anchor="w").pack(side="left")
         self.stock_e = tk.Entry(row_stock, bd=1, relief="solid")
         self.stock_e.pack(side="left", fill="x", expand=True)
+        GhostButton(left.inner, "Add Stock to Existing Product", self.add_existing_stock).pack(anchor="w", pady=(2, 4))
 
         btn_row = tk.Frame(left.inner, bg=UI.CARD)
         btn_row.pack(fill="x", pady=(12, 0))
@@ -7695,9 +7710,9 @@ class ProductsPage(tk.Frame):
             location = row_get(r, "location", "")
 
             try:
-                price_str = f"{float(sell_price):.2f}"
+                price_str = money(sell_price).lstrip("$")
             except Exception:
-                price_str = "0.00"
+                price_str = "0"
 
             self.prod_tree.insert("", tk.END, iid=str(pid), tags=tags, values=(
                 name,
@@ -7856,8 +7871,10 @@ class ProductsPage(tk.Frame):
         try:
             name = self.edit_name.get().strip()
             price = float(self.edit_price.get().strip())
-            stock = int(float(self.edit_stock.get().strip()))
-            low = int(float(self.edit_low.get().strip() or "0"))
+            if price != float(row_get(getattr(self, "_product_rows_by_id", {}).get(self.selected_product_id, {}), "sell_price", 0)):
+                price = sale_price(price)
+            stock = stock_quantity(self.edit_stock.get().strip())
+            low = stock_quantity(self.edit_low.get().strip() or "0")
             location = self.edit_location.get().strip()
             category = self.edit_category.get().strip()
             brand = self.edit_brand.get().strip()
@@ -7923,6 +7940,52 @@ class ProductsPage(tk.Frame):
         else:
             messagebox.showwarning("Not sent", f"Could not send label to Host.\n\n{msg}")
 
+    def add_existing_stock(self):
+        try:
+            quantity = stock_quantity(self.stock_e.get().strip())
+            if quantity <= 0:
+                raise ValueError("Enter the number of units to add in Stock qty.")
+            name = catalog_name_key(self.name_e.get())
+            barcode = _digits_only(self.barcode_e.get())
+            price_text = self.price_e.get().strip()
+            if barcode:
+                existing = find_product_by_barcode(barcode)
+                candidates = [existing] if existing else []
+            elif name:
+                candidates = [row for row in list_products("") if catalog_name_key(row["name"]) == name]
+                if price_text:
+                    price = money_amount(price_text)
+                    candidates = [row for row in candidates if money_amount(row["sell_price"]) == price]
+            elif self.selected_product_id:
+                row = self._product_rows_by_id.get(self.selected_product_id)
+                candidates = [row] if row else []
+            else:
+                raise ValueError("Enter the existing product name or scan its barcode.")
+            candidates = [row for row in candidates if str(row_get(row, "category") or "").casefold() != "quick"]
+            if not candidates:
+                raise ValueError("No matching product found. Check the name, selling price or barcode.")
+            if len(candidates) > 1:
+                candidates.sort(key=lambda row: (-int(row["stock_qty"]), str(row["barcode"])))
+                options = "\n".join(
+                    f"{index + 1}. {row['name']} | {money(row['sell_price'])} | stock {row['stock_qty']} | {row['barcode']}"
+                    for index, row in enumerate(candidates)
+                )
+                choice = simpledialog.askinteger("Choose existing product", options + "\n\nProduct number",
+                                                 initialvalue=1, minvalue=1, maxvalue=len(candidates), parent=self)
+                if choice is None:
+                    return
+                product = candidates[choice - 1]
+            else:
+                product = candidates[0]
+            updated = receive_stock(int(product["id"]), quantity, note="Stock received from Add Product")
+        except (ValueError, RuntimeError, OSError) as exc:
+            messagebox.showerror("Add Stock", str(exc), parent=self)
+            return
+        self.last_barcode.set(f"Added {int(quantity)} to {updated['name']} | Stock {updated['stock_qty']} | {updated['barcode']}")
+        self.stock_e.delete(0, tk.END)
+        self.refresh_list()
+        self.stock_e.focus_set()
+
     def add_clicked(self, print_stock: bool = False, send_host_print: bool = False):
         name = self.name_e.get().strip()
         if not name:
@@ -7930,23 +7993,23 @@ class ProductsPage(tk.Frame):
             return
 
         try:
-            price = money_amount(self.price_e.get().strip())
+            price = sale_price(self.price_e.get().strip())
             if price < 0:
                 raise ValueError("Negative price")
         except ValueError:
-            messagebox.showerror("Invalid", "Enter a valid, non-negative sell price.")
+            messagebox.showerror("Invalid", "Enter a non-negative whole dollar selling price.")
             return
 
         try:
-            stock = int(float(self.stock_e.get().strip() or "0"))
+            stock = stock_quantity(self.stock_e.get().strip() or "0")
         except Exception:
-            messagebox.showerror("Invalid", "Stock qty must be a number.")
+            messagebox.showerror("Invalid", "Stock qty must be a whole number.")
             return
 
         try:
-            low = int(float(self.low_e.get().strip() or "0"))
+            low = stock_quantity(self.low_e.get().strip() or "0")
         except Exception:
-            messagebox.showerror("Invalid", "Low stock level must be a number.")
+            messagebox.showerror("Invalid", "Low stock level must be a whole number.")
             return
 
         location = self.location_e.get().strip() if hasattr(self, "location_e") else ""
@@ -14984,7 +15047,7 @@ class PartialPaymentsPanel(tk.Frame):
         if account["remaining"]:
             self.form.pack(fill="x", pady=(6, 0))
             if changed:
-                self.amount.set(f"{account['remaining']:.2f}")
+                self.amount.set(money(account["remaining"]).lstrip("$"))
         else:
             self.form.pack_forget()
             self.amount.set("")
@@ -16789,7 +16852,7 @@ def _spin_wheel_manager_window(parent):
             if not row:
                 return f"Missing item ({barcode})"
             stock = int(row_get(row, "stock_qty") or 0)
-            suffix = "OUT OF STOCK" if stock <= 0 else f"{stock} in stock"
+            suffix = f"Stock {stock}"
             return f"{row['name']} ({barcode}) - {suffix}"
         return "No prize"
 
@@ -16904,14 +16967,6 @@ def _spin_wheel_manager_window(parent):
                     messagebox.showerror("Item not found", "Enter the barcode of an existing product.", parent=popup)
                     return
                 prize["barcode"] = str(row_get(product, "barcode") or barcode)
-                if bool(enabled_var.get()) and weight > 0 and int(row_get(product, "stock_qty") or 0) <= 0:
-                    if not messagebox.askyesno(
-                        "Item out of stock",
-                        "This item is currently out of stock. Save the prize anyway?\n\n"
-                        "Cashiers will not land on it until the item is restocked.",
-                        parent=popup,
-                    ):
-                        return
             if index is None:
                 prizes.append(prize)
             else:
@@ -17670,12 +17725,14 @@ def _seasonal_sale_manager_window(parent):
         kind = "percent" if method_var.get() == "Discount %" else "price"
         if kind == "percent" and not (0 < value <= 100):
             raise ValueError("Discount percentage must be between 0 and 100.")
-        if kind == "price" and value <= 0:
-            raise ValueError("Fixed sale price must be greater than zero.")
+        if kind == "price":
+            value = sale_price(raw)
+            if value <= 0:
+                raise ValueError("Fixed sale price must be greater than zero.")
         return kind, value
 
     def offer_details(offer, regular_price):
-        new_price = seasonal_unit_price(regular_price, offer)
+        new_price = whole_money_round_up(seasonal_unit_price(regular_price, offer))
         label = "Fixed price" if offer["type"] == "price" else f"{offer['pct']:g}% off"
         return label, new_price
 
@@ -17784,7 +17841,7 @@ def _seasonal_sale_manager_window(parent):
             elif kind == "price":
                 preview = money(value) if value < regular else "Invalid"
             else:
-                preview = money(seasonal_unit_price(regular, {"type": "percent", "pct": value}))
+                preview = money(whole_money_round_up(seasonal_unit_price(regular, {"type": "percent", "pct": value})))
             iid = f"result_{index}"
             result_rows[iid] = {"barcode": bc, "name": name, "price": regular}
             result_tree.insert(
@@ -18109,7 +18166,8 @@ def _offer_definition_window(parent, field):
     merging = field == "catalog_groups"
     title = "Merge Items" if merging else "Mixed Bundles"
     try:
-        catalog = {str(row["barcode"]): row for row in list_products("")}
+        catalog = {str(row["barcode"]): row for row in list_products("")
+                   if str(row_get(row, "category") or "").casefold() != "quick"}
         records = get_saved_offer_definitions(field)
     except Exception as exc:
         messagebox.showerror(title, str(exc), parent=parent)
@@ -18147,6 +18205,8 @@ def _offer_definition_window(parent, field):
     price = tk.StringVar()
     primary = tk.StringVar()
     search = tk.StringVar()
+    same_names = tk.BooleanVar(value=merging)
+    names = Counter(catalog_name_key(row["name"]) for row in catalog.values())
     quantity = tk.StringVar(value="1")
     components = {}
     active_key = None
@@ -18167,7 +18227,10 @@ def _offer_definition_window(parent, field):
     if not merging:
         tk.Label(search_row, text="Qty", bg=UI.CARD).pack(side="left", padx=(8, 4))
         ttk.Entry(search_row, textvariable=quantity, width=5).pack(side="left", padx=(0, 6))
-    results = ttk.Treeview(right, columns=("name", "price", "barcode", "stock"), show="headings", selectmode="browse", height=7)
+    filter_row = tk.Frame(right, bg=UI.CARD)
+    filter_row.pack(fill="x", pady=(0, 6))
+    tk.Checkbutton(filter_row, text="Same names only", variable=same_names, bg=UI.CARD).pack(side="left")
+    results = ttk.Treeview(right, columns=("name", "price", "barcode", "stock"), show="headings", selectmode="extended", height=7)
     selected = ttk.Treeview(right, columns=("name", "barcode", "quantity"), show="headings", selectmode="browse", height=5)
     for tree, cols in ((results, (("name", "Product", 190), ("price", "Price", 68), ("barcode", "Barcode", 128), ("stock", "Stock", 55))),
                        (selected, (("name", "Products in this group" if merging else "Products in this bundle", 250),
@@ -18190,12 +18253,23 @@ def _offer_definition_window(parent, field):
         tokens = search.get().strip().casefold().split()
         exact = next((code for code in barcode_candidates(search.get()) if code in catalog), None) if search.get().strip().isdigit() else None
         results.delete(*results.get_children())
-        for code, row in catalog.items():
-            if (exact and code != exact) or (not exact and not all(token in f"{row['name']} {code}".casefold() for token in tokens)):
+        ordered = sorted(catalog.items(), key=lambda item: (
+            catalog_name_key(item[1]["name"]), -int(item[1]["stock_qty"]), str(item[0])))
+        exact_name = catalog_name_key(catalog[exact]["name"]) if exact else ""
+        for code, row in ordered:
+            name_key = catalog_name_key(row["name"])
+            if same_names.get() and not exact and names[name_key] < 2:
+                continue
+            if exact:
+                if code != exact and not (same_names.get() and name_key == exact_name):
+                    continue
+            elif not all(token in f"{row['name']} {code}".casefold() for token in tokens):
                 continue
             results.insert("", tk.END, iid=code, values=(row["name"], money(row["sell_price"]), code, row["stock_qty"]))
         children = results.get_children()
-        if tokens and len(children) == 1:
+        if exact and results.exists(exact):
+            results.selection_set(exact)
+        elif tokens and len(children) == 1:
             results.selection_set(children[0])
 
     def refresh_components():
@@ -18204,11 +18278,13 @@ def _offer_definition_window(parent, field):
             label = row_get(catalog.get(code), "name", "Product unavailable")
             selected.insert("", tk.END, iid=code, values=(label, code, count))
 
-    def add_component(_event=None):
+    def add_component(_event=None, *, matching_name=False):
         choice = results.selection()
         if not choice:
             return "break"
-        code = choice[0]
+        if matching_name:
+            selected_name = catalog_name_key(catalog[choice[0]]["name"])
+            choice = [code for code, row in catalog.items() if catalog_name_key(row["name"]) == selected_name]
         try:
             count = 1 if merging else int(quantity.get())
             if not 1 <= count <= 999:
@@ -18216,11 +18292,16 @@ def _offer_definition_window(parent, field):
         except ValueError:
             messagebox.showerror(title, "Enter a quantity between 1 and 999.", parent=win)
             return "break"
-        components[code] = count
+        for code in choice:
+            components[code] = count
         if merging and not primary.get().strip():
-            primary.set(code)
+            preferred = max(choice, key=lambda code: int(catalog[code]["stock_qty"]))
+            primary.set(preferred)
+            if not name.get().strip():
+                name.set(catalog[preferred]["name"])
+            if not price.get().strip():
+                price.set(money(whole_money_round_up(catalog[preferred]["sell_price"])).lstrip("$"))
         refresh_components()
-        search.set("")
         entry.focus_set()
         return "break"
 
@@ -18244,7 +18325,7 @@ def _offer_definition_window(parent, field):
         active_key = choice[0]
         record = records[active_key]
         name.set(record["name"])
-        price.set(f"{record['price']:.2f}")
+        price.set(money(record["price"]).lstrip("$"))
         primary.set(record.get("primary_barcode", ""))
         components.clear()
         components.update(record["items"])
@@ -18263,7 +18344,7 @@ def _offer_definition_window(parent, field):
     def save():
         nonlocal records, active_key
         try:
-            record = {"name": name.get(), "price": money_amount(price.get().strip()), "items": dict(components)}
+            record = {"name": name.get(), "price": sale_price(price.get().strip()), "items": dict(components)}
             if merging:
                 code = primary.get().strip()
                 if not code:
@@ -18295,6 +18376,8 @@ def _offer_definition_window(parent, field):
     GhostButton(left_actions, "New", start_new).pack(side="left")
     GhostButton(left_actions, "Remove", remove_saved).pack(side="right")
     GhostButton(search_row, "Add", add_component).pack(side="right", padx=(6, 0))
+    GhostButton(filter_row, "Add Same Name", lambda: add_component(matching_name=True)).pack(side="right")
+    same_names.trace_add("write", refresh_results)
     GhostButton(actions, "Remove Product", remove_component).pack(side="left")
     PrimaryButton(actions, "Save Group" if merging else "Save Bundle", save).pack(side="right")
     saved.bind("<<TreeviewSelect>>", load_selected)
@@ -18484,7 +18567,7 @@ def _bundle_offer_manager_window(parent):
         except Exception:
             qty = 0
         try:
-            offer_price = float(str(price_var.get() or "").strip().replace("$", ""))
+            offer_price = sale_price(str(price_var.get() or "").strip().replace("$", ""))
         except Exception:
             offer_price = 0.0
         if qty < 2:

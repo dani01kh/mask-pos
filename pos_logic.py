@@ -4677,26 +4677,27 @@ def _allocate_merged_items(cur, cart_lines):
                       AND LOWER(TRIM(COALESCE(category,''))) <> 'quick'""", tuple(group["items"]),
             ).fetchall()
             stock[key] = [(-int(row["stock_qty"]), row["barcode"] != group["primary_barcode"],
-                           row["barcode"], int(row["id"])) for row in rows if row["stock_qty"] > 0]
+                           row["barcode"], int(row["id"])) for row in rows]
             heapq.heapify(stock[key])
         pool = stock[key]
         quantity = int(line["qty"])
-        if sum(-entry[0] for entry in pool) < quantity:
-            raise ValueError(f"Insufficient stock across the barcodes linked to {group['name']}.")
+        if not pool:
+            raise ValueError(f"No active products are linked to {group['name']}.")
         allocated = Counter()
         for _ in range(quantity):
             negative_stock, secondary, actual_barcode, product_id = heapq.heappop(pool)
             allocated[(product_id, actual_barcode)] += 1
-            if negative_stock < -1:
-                heapq.heappush(pool, (negative_stock + 1, secondary, actual_barcode, product_id))
+            heapq.heappush(pool, (negative_stock + 1, secondary, actual_barcode, product_id))
         line_total = line.get("line_total", line.get("subtotal"))
         total = money_cents(line_total if line_total is not None else decimal_amount(line.get("price")) * quantity)
+        step = 100 if total % 100 == 0 else 1
+        total //= step
         running_qty = applied = 0
         for (product_id, actual_barcode), take in allocated.items():
             running_qty += take
             amount = (2 * total * running_qty + quantity) // (2 * quantity)
             expanded.append({**line, "product_id": product_id, "barcode": actual_barcode,
-                             "qty": take, "line_total": (amount - applied) / 100})
+                             "qty": take, "line_total": (amount - applied) * step / 100})
             applied = amount
     return expanded
 
@@ -5257,8 +5258,6 @@ def create_sale(cart_lines, payment_method="CASH", customer_name="", order_disco
                 raise ValueError("A product in this cart has been archived")
             if str(product_snapshot["category"] or "").strip().lower() != "quick":
                 before_stock = int(product_snapshot["stock_qty"] or 0)
-                if before_stock < qty:
-                    raise ValueError(f"Insufficient stock for {l.get('name') or 'an item'}")
                 after_stock = before_stock - qty
                 cur.execute("UPDATE products SET stock_qty=? WHERE id=?", (after_stock, int(pid)))
                 _record_inventory_movement_cur(cur, int(pid), -qty, before_stock, after_stock,

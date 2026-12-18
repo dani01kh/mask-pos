@@ -3,7 +3,7 @@
 from collections import defaultdict
 import re
 
-from money import allocate_discount, cents
+from money import allocate_discount, cents, whole_amount
 
 
 DEFINITION_FIELDS = {"catalog_groups", "mixed_bundle_offers"}
@@ -77,10 +77,12 @@ def barcode_groups(groups):
             for barcode in (*group["items"], group["primary_barcode"])}
 
 
-def mixed_bundle_discounts(lines, bundles):
-    """Use each unit once and allocate each complete bundle's savings in cents."""
+def mixed_bundle_discounts(lines, bundles, *, whole_dollars=False):
+    """Use each unit once and allocate each complete bundle's savings."""
+    scale = 1 if whole_dollars else 100
+    to_units = (lambda value: int(whole_amount(value))) if whole_dollars else cents
     available = defaultdict(list)
-    base_totals = [cents(line.get("line_total")) for line in lines]
+    base_totals = [to_units(line.get("line_total")) for line in lines]
     quantities = [int(line.get("qty") or 0) for line in lines]
     used = [0] * len(lines)
     discounts = [0] * len(lines)
@@ -105,7 +107,7 @@ def mixed_bundle_discounts(lines, bundles):
                     break
             if needed:
                 return [], 0
-        return portions, sum(part[2] for part in portions) - cents(bundle["price"])
+        return portions, sum(part[2] for part in portions) - to_units(bundle["price"])
 
     while True:
         best_portions, best_saving, best_name = [], 0, ""
@@ -115,10 +117,11 @@ def mixed_bundle_discounts(lines, bundles):
                 best_portions, best_saving, best_name = portions, saving, bundle["name"]
         if not best_portions:
             break
-        shares = allocate_discount([part[2] / 100 for part in best_portions], best_saving / 100)
+        shares = allocate_discount([part[2] / scale for part in best_portions], best_saving / scale,
+                                   whole_dollars=whole_dollars)
         for (index, quantity, _), share in zip(best_portions, shares):
             used[index] += quantity
-            discounts[index] += cents(share)
+            discounts[index] += to_units(share)
             if best_name not in names[index]:
                 names[index].append(best_name)
-    return [(discount / 100, labels) for discount, labels in zip(discounts, names)]
+    return [(discount / scale, labels) for discount, labels in zip(discounts, names)]
