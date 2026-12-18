@@ -1,12 +1,18 @@
 """Shared settings and cent-accurate pricing for product groups and mixed bundles."""
 
 from collections import defaultdict
+from contextlib import closing
+from pathlib import Path
 import re
 
 from money import allocate_discount, cents, whole_amount
 
 
 DEFINITION_FIELDS = {"catalog_groups", "mixed_bundle_offers"}
+
+
+def merge_match_key(name, price):
+    return " ".join(str(name or "").split()).casefold(), cents(price)
 
 
 def normalize_definition(field, record):
@@ -69,6 +75,28 @@ def save_definition(base_dir, field, key, record):
             records[key] = definition
         return {field: records}
 
+    if field == "catalog_groups" and definition is not None:
+        import pos_storage
+
+        barcodes = list(definition["items"])
+        placeholders = ",".join("?" for _ in barcodes)
+        with pos_storage.operation("save_catalog_group"):
+            with closing(pos_storage.connect(Path(base_dir) / "pos.db", timeout=5)) as conn:
+                rows = conn.execute(f"""
+                    SELECT name, sell_price FROM products
+                    WHERE barcode IN ({placeholders}) AND COALESCE(is_deleted, 0) = 0
+                      AND LOWER(TRIM(COALESCE(category, ''))) <> 'quick'
+                """, barcodes).fetchall()
+                if len(rows) != len(barcodes):
+                    raise ValueError("Select active catalog products to merge.")
+                if len({merge_match_key(row[0], row[1]) for row in rows}) != 1:
+                    raise ValueError("Only products with the same name and selling price can be merged.")
+                primary = definition["primary_barcode"]
+                if primary not in definition["items"] and conn.execute(
+                    "SELECT 1 FROM products WHERE barcode = ?", (primary,)
+                ).fetchone():
+                    raise ValueError("Choose a barcode in this set or enter a new barcode.")
+                return get_definitions(update_config(base_dir, change), field)
     return get_definitions(update_config(base_dir, change), field)
 
 

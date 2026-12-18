@@ -412,7 +412,7 @@ class ReliabilityTests(unittest.TestCase):
     def test_merged_barcode_uses_highest_stock_and_keeps_the_sale_total(self):
         import pos_offers
         first, second = "1234567890128", "1234567890129"
-        backend.add_product("Another label", sell_price=8, stock_qty=30, barcode=second)
+        backend.add_product("Test item", sell_price=2.5, stock_qty=30, barcode=second)
         pos_offers.save_definition(self.base, "catalog_groups", "style", {
             "name": "6602", "price": 4.25, "items": {first: 1, second: 1}, "primary_barcode": "6602",
         })
@@ -439,6 +439,29 @@ class ReliabilityTests(unittest.TestCase):
         sale, lines = logic.get_sale_receipt_data(sale_id)
         self.assertEqual(sale["total_amount"], 170)
         self.assertTrue(all(float(line["line_total"]).is_integer() for line in lines))
+
+    def test_merges_require_the_same_name_and_price_and_can_be_undone(self):
+        import pos_offers
+        first = "1234567890128"
+        match, wrong_name, wrong_price = "1234567890129", "1234567890130", "1234567890131"
+        backend.add_product("  TEST   ITEM ", sell_price=2.5, stock_qty=4, barcode=match)
+        backend.add_product("Socks", sell_price=2.5, stock_qty=3, barcode=wrong_name)
+        backend.add_product("Test item", sell_price=3, stock_qty=2, barcode=wrong_price)
+        def record(second, primary="6602"):
+            return {"name": "Test item", "price": 5, "items": {first: 1, second: 1}, "primary_barcode": primary}
+        for other in (wrong_name, wrong_price):
+            with self.assertRaisesRegex(ValueError, "same name and selling price"):
+                pos_offers.save_definition(self.base, "catalog_groups", "duplicate", record(other))
+        with self.assertRaisesRegex(ValueError, "barcode in this set"):
+            pos_offers.save_definition(self.base, "catalog_groups", "duplicate", record(match, wrong_name))
+        self.assertFalse(backend.get_saved_offer_definitions("catalog_groups"))
+        saved = pos_offers.save_definition(self.base, "catalog_groups", "duplicate", record(match))
+        self.assertEqual(set(pos_offers.barcode_groups(saved)), {first, match, "6602"})
+        undone = backend.save_offer_definition("catalog_groups", "duplicate", None)
+        self.assertEqual(undone, {})
+        self.assertEqual(logic.find_product_by_barcode(first)["stock_qty"], 20)
+        self.assertEqual(logic.find_product_by_barcode(match)["stock_qty"], 4)
+        self.assertEqual(logic.find_product_by_barcode(match)["sell_price"], 2.5)
 
     def test_partial_payments_and_a_return_reconcile_on_the_customer_receipt(self):
         sale_id = backend.create_sale(

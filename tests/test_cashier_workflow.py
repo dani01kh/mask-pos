@@ -238,7 +238,7 @@ backend.adjust_stock(backend.find_product_by_barcode(other)["id"], 5)
 third = "1999876543210"
 backend.add_product("Bundle partner", sell_price=4, stock_qty=3, barcode=third)
 same_price_code = "1999876543211"
-backend.add_product("Same name", sell_price=5, stock_qty=0, barcode=same_price_code)
+backend.add_product("Same name", sell_price=5, stock_qty=5, barcode=same_price_code)
 second_group_codes = {"1999876543212", "1999876543213"}
 for code in second_group_codes:
     backend.add_product("Another duplicate", sell_price=9, stock_qty=1, barcode=code)
@@ -265,7 +265,7 @@ components = next(w for w in widgets if isinstance(w, ttk.Treeview) and "quantit
 assert set(components.get_children()) == {legacy, same_price_code}
 assert set(results.selection()) == {legacy, same_price_code}
 assert results.item(matching_root, "text").startswith("☑")
-assert group_name.get() == "Same name" and group_price.get() == "5" and primary_barcode.get() == legacy
+assert group_name.get() == "Same name" and group_price.get() == "5" and primary_barcode.get() == same_price_code
 results.selection_remove(same_price_code)
 results.event_generate("<<TreeviewSelect>>")
 assert set(components.get_children()) == {legacy}
@@ -275,22 +275,38 @@ results.event_generate("<<TreeviewSelect>>")
 assert set(components.get_children()) == {legacy, same_price_code}
 press(merge, "All Duplicates")
 assert group_search.get() == "" and len(results.get_children()) == 2
-next(w for w in widgets if isinstance(w, tk.Checkbutton) and w.cget("text") == "Show only same-name, same-price sets").invoke()
+second_root = next(root for root in results.get_children() if set(results.get_children(root)) == second_group_codes)
+results.selection_set(second_root)
+results.event_generate("<<TreeviewSelect>>")
+assert set(components.get_children()) == second_group_codes, components.get_children()
+assert group_name.get() == "Another duplicate" and group_price.get() == "9"
+matching_root = next(root for root in results.get_children() if set(results.get_children(root)) == {legacy, same_price_code})
+results.selection_set(matching_root)
+results.event_generate("<<TreeviewSelect>>")
+assert set(components.get_children()) == {legacy, same_price_code}
 group_search.delete(0, tk.END)
 group_search.insert(0, other)
-assert {code for root in results.get_children() for code in results.get_children(root)} == {legacy, same_price_code, other}
-results.selection_add(other)
-results.event_generate("<<TreeviewSelect>>")
-assert set(components.get_children()) == {legacy, same_price_code, other}
-group_name.delete(0, tk.END)
-group_name.insert(0, "6602")
-group_price.delete(0, tk.END)
-group_price.insert(0, "7")
-primary_barcode.delete(0, tk.END)
-primary_barcode.insert(0, "6602")
-press(merge, "Merge Selected")
-assert len(backend.get_saved_offer_definitions("catalog_groups")) == 1
+assert not results.get_children(), "A product with a different price appeared as a merge candidate"
+press(merge, "All Duplicates")
+def save_selected_merge():
+    group_name.delete(0, tk.END)
+    group_name.insert(0, "6602")
+    group_price.delete(0, tk.END)
+    group_price.insert(0, "7")
+    primary_barcode.delete(0, tk.END)
+    primary_barcode.insert(0, "6602")
+    press(merge, "Merge Selected")
+    saved = backend.get_saved_offer_definitions("catalog_groups")
+    assert len(saved) == 1 and set(next(iter(saved.values()))["items"]) == {legacy, same_price_code}
+save_selected_merge()
 assert {code for root in results.get_children() for code in results.get_children(root)} == second_group_codes
+press(merge, "Undo Merge")
+assert not backend.get_saved_offer_definitions("catalog_groups")
+assert {code for root in results.get_children() for code in results.get_children(root)} == second_group_codes | {legacy, same_price_code}
+matching_root = next(root for root in results.get_children() if set(results.get_children(root)) == {legacy, same_price_code})
+results.selection_set(matching_root)
+results.event_generate("<<TreeviewSelect>>")
+save_selected_merge()
 merge.destroy()
 scan(legacy)
 scan("6602")
@@ -298,7 +314,7 @@ assert [(line["barcode"], line["qty"], line["price"]) for line in cashier.cart_l
 
 backend.set_bundle_offers_enabled(False)
 backend.save_offer_definition("mixed_bundle_offers", "test-mix", {
-    "name": "Mixed set", "price": 13, "items": {other: 1, third: 2},
+    "name": "Mixed set", "price": 13, "items": {same_price_code: 1, third: 2},
 })
 scan("2*")
 scan(third)
@@ -315,7 +331,8 @@ payment.insert(0, "5")
 cashier.primary_action_btn.invoke()
 assert not cashier.cart_lines, (cashier._stage, messages)
 assert backend.find_product_by_barcode(legacy)["stock_qty"] == 2
-assert backend.find_product_by_barcode(other)["stock_qty"] == 3
+assert backend.find_product_by_barcode(same_price_code)["stock_qty"] == 3
+assert backend.find_product_by_barcode(other)["stock_qty"] == 5
 assert "PartialPaymentsPage" not in ui._page_factories
 cashier.add_or_increment_quick_item("Catalog item", 3, same_code)
 cashier.primary_action_btn.invoke()
