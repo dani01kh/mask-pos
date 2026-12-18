@@ -149,6 +149,51 @@ def descendants(parent):
 def press(parent, label):
     next(w for w in descendants(parent) if isinstance(w, tk.Button) and w.cget("text") == label).invoke()
 
+gift_items = [
+    {"name": "Jacket (SALE -20%)", "qty": 2, "price": 20},
+    {"name": "Shoes", "qty": 1, "price": 30},
+    {"name": "Shirt", "qty": 1, "price": 15},
+]
+def choose_gifts(button, clear=False):
+    def choose(dialog, window=None):
+        if clear:
+            press(dialog, "Clear All")
+            next(w for w in descendants(dialog) if isinstance(w, tk.Checkbutton) and w.cget("text") == "Jacket").invoke()
+        press(dialog, button)
+    with patch.object(tk.Toplevel, "wait_window", choose):
+        return cashier._select_gift_receipts(gift_items)
+
+separate = choose_gifts("Print Separately")
+assert [(batch[0]["name"], batch[0]["qty"]) for batch in separate] == [("Jacket", 2), ("Shoes", 1), ("Shirt", 1)]
+assert all(len(batch) == 1 for batch in separate)
+units = choose_gifts("One per Unit", clear=True)
+assert len(units) == 2 and all(batch[0]["name"] == "Jacket" and batch[0]["qty"] == 1 for batch in units)
+assert len(choose_gifts("Print Together")[0]) == 3
+assert choose_gifts("Cancel") is None
+def correct_gift_quantity(dialog, window=None):
+    spin = next(w for w in descendants(dialog) if isinstance(w, tk.Spinbox))
+    spin.delete(0, tk.END)
+    spin.insert(0, "1.5")
+    press(dialog, "Print Separately")
+    assert dialog.winfo_exists()
+    spin.delete(0, tk.END)
+    spin.insert(0, "1")
+    press(dialog, "Print Separately")
+with (patch.object(tk.Toplevel, "wait_window", correct_gift_quantity),
+      patch.object(messagebox, "showerror") as invalid_quantity):
+    corrected = cashier._select_gift_receipts(gift_items)
+    assert invalid_quantity.call_count == 1 and corrected[0][0]["qty"] == 1
+assert gift_items[0]["name"] == "Jacket (SALE -20%)" and gift_items[0]["qty"] == 2
+with (patch.object(app, "print_configured_gift_receipt", side_effect=[True, False]) as gift_printer,
+      patch.object(messagebox, "showwarning") as warning):
+    assert not cashier._print_gift_receipts({"id": 1}, separate)
+    assert gift_printer.call_count == 2 and "Sent 1 of 3" in warning.call_args.args[1]
+import receipt_pdf
+with patch.object(receipt_pdf.tempfile, "gettempdir", return_value=str(base)):
+    pdfs = [receipt_pdf.create_gift_receipt_pdf("Mask POS", {"id": 1, "receipt_code": "123", "created_at": "2026-12-18"}, batch)
+            for batch in separate]
+    assert len(set(pdfs)) == 3 and all(path.read_bytes().startswith(b"%PDF") for path in pdfs)
+
 cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
 amount = next(w for w in descendants(cashier.cash_frame) if type(w) is tk.Entry)
@@ -183,7 +228,19 @@ cashier.primary_action_btn.invoke()
 assert cashier._stage == "cash"
 assert not backend.list_quick_products(), "Payment preview created catalog rows"
 assert cashier.primary_action_btn.cget("state") == "normal", cashier.primary_action_btn.cget("text")
-cashier.primary_action_btn.invoke()
+def choose_three_gifts(dialog, window=None):
+    assert dialog.title() == "Gift Receipts", dialog.title()
+    checkboxes = [w for w in descendants(dialog) if isinstance(w, tk.Checkbutton)]
+    assert len(checkboxes) == 4
+    checkboxes[-1].invoke()
+    press(dialog, "Print Separately")
+cashier.gift_var.set(True)
+with (patch.object(tk.Toplevel, "wait_window", choose_three_gifts),
+      patch.object(app, "print_configured_gift_receipt", return_value=True) as gift_printer):
+    cashier.primary_action_btn.invoke()
+    assert gift_printer.call_count == 3
+    assert all(len(call.args[2]) == 1 for call in gift_printer.call_args_list)
+cashier.gift_var.set(False)
 assert not cashier.cart_lines, (cashier._stage, cashier._processing_sale, messages)
 assert backend.find_product_by_barcode(legacy)["stock_qty"] == 0
 assert backend.find_product_by_barcode(other)["stock_qty"] == 0

@@ -3,6 +3,7 @@ from pathlib import Path
 from datetime import datetime
 import tempfile
 import re
+from uuid import uuid4
 from textwrap import wrap
 
 from reportlab.pdfgen import canvas
@@ -362,19 +363,24 @@ def create_gift_receipt_pdf(shop_name: str, sale, items) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     sale_id = _row_get(sale, "id", "0")
-    pdf_path = out_dir / f"gift_receipt_{sale_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+    pdf_path = out_dir / f"gift_receipt_{sale_id}_{uuid4().hex}.pdf"
 
     paper_w = 80 * mm
     line_h = 5.0 * mm
 
-    header_lines = 8
-    item_lines = max(0, len(items)) * 1
-    footer_lines = 8
-    barcode_block = 32 * mm
-    min_h = 130 * mm
-    est_h = (header_lines + item_lines + footer_lines) * line_h + barcode_block + 18 * mm
-    paper_h = max(min_h, min(800 * mm, est_h))
+    gift_lines = []
+    for it in items:
+        name = _gift_receipt_item_name(_row_get(it, "name", ""))
+        qty = int(_row_get(it, "qty", 0) or 0)
+        gift_lines.extend(wrap(f"{qty} x {name}", width=28) or [""])
+
     TOP_SAFE = 8 * mm  # safe top margin to avoid first-line clipping on thermal printers
+    policy_lines = return_policy_receipt_lines(sale)
+    header_lines = 5 if shop_name else 4
+    footer_lines = 3 + len(policy_lines)
+    footer_space = footer_lines * line_h + 36 * mm
+    est_h = TOP_SAFE + (header_lines + len(gift_lines)) * line_h + footer_space
+    paper_h = max(90 * mm, min(800 * mm, est_h))
 
     c = canvas.Canvas(str(pdf_path), pagesize=(paper_w, paper_h))
 
@@ -404,21 +410,18 @@ def create_gift_receipt_pdf(shop_name: str, sale, items) -> Path:
     draw_center(f"Date: {created_at}", size=10)
     draw_left("-" * 42, size=10)
 
-    max_chars = 30
-    for it in items:
-        name = _gift_receipt_item_name(_row_get(it, "name", ""))
-        qty = int(_row_get(it, "qty", 0) or 0)
-        line = f"{qty} x {name}"
-        draw_left(line[:max_chars], size=10)
-
-        if y < 40 * mm:
+    for line in gift_lines:
+        if y < footer_space + line_h - 0.1:
             c.showPage()
             y = paper_h - TOP_SAFE
             c.setPageSize((paper_w, paper_h))
+        text_width = c.stringWidth(line, "Helvetica", 10)
+        size = min(10, 10 * (paper_w - 2 * left) / max(1, text_width))
+        draw_left(line, size=size)
 
     draw_left("-" * 42, size=10)
     draw_center("For exchange only", size=9)
-    for policy_line in return_policy_receipt_lines(sale):
+    for policy_line in policy_lines:
         draw_center(policy_line, bold=True, size=9)
     draw_center("")
 

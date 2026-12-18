@@ -6038,29 +6038,21 @@ class CashierPage(tk.Frame):
                 self.update()
 
                 printed_normal = False
-                printed_gift = False
                 if sale is not None:
                     try:
                         printed_normal = bool(print_configured_receipt(get_store_name(), sale, items))
                     except Exception:
                         printed_normal = False
 
-                # If Gift receipt checkbox is ON, print the gift copy too
-                user_cancelled_gift = False
+                # The gift selection can contain one combined receipt or a batch of individual receipts.
                 if sale is not None and bool(getattr(self, "gift_var", None).get() if getattr(self, "gift_var",
                                                                                               None) is not None else False):
                     try:
-                        gift_items = self._select_gift_items(items)
-                        if gift_items is not None:
-                            if len(gift_items) > 0:
-                                printed_gift = bool(print_configured_gift_receipt(get_store_name(), sale, gift_items))
-                            else:
-                                printed_gift = True
-                        else:
-                            user_cancelled_gift = True
-                            printed_gift = True
-                    except Exception:
-                        printed_gift = False
+                        gift_receipts = self._select_gift_receipts(items)
+                        if gift_receipts:
+                            self._print_gift_receipts(sale, gift_receipts)
+                    except Exception as exc:
+                        messagebox.showwarning("Gift receipt", f"Sale saved. Use Reprint to prepare the gift receipts.\n{exc}", parent=self)
 
                 # Do not open the PDF viewer as a print fallback; report the print failure clearly.
                 if sale is not None and not printed_normal:
@@ -6070,14 +6062,6 @@ class CashierPage(tk.Frame):
                         "Check Settings > Receipt Printer and use Test Print."
                     )
 
-                if sale is not None and (bool(getattr(self, "gift_var", None).get() if getattr(self, "gift_var",
-                                                                                               None) is not None else False)) and (
-                not printed_gift) and not user_cancelled_gift:
-                    messagebox.showwarning(
-                        "Gift print failed",
-                        "The gift receipt was not sent to the printer.\n\n"
-                        "Check Settings > Receipt Printer and use Test Print."
-                    )
                 self.cart_lines = []
                 self._undo_stack.clear()
                 self._wheel_prize_claimed = False
@@ -6158,18 +6142,21 @@ class CashierPage(tk.Frame):
         cash_e.bind("<Return>", complete_from_entry)
         cash_e.bind("<KP_Enter>", complete_from_entry)
 
-    def _select_gift_items(self, items):
-        """Prompt user with a dialog to select which items and what quantities to include in the gift receipt.
-        
-        Returns:
-            list[dict]: A list of items to include in the gift receipt (cloned with updated qty),
-                        or None if the user cancelled the dialog.
-        """
-        top = self.winfo_toplevel()
+    def _select_gift_receipts(self, items, *, parent=None):
+        """Return a list of gift receipt item lists, or None when cancelled."""
+        items = [dict(item) for item in items if int(row_get(item, "qty", 0) or 0) > 0]
+        if not items:
+            messagebox.showinfo("Gift receipts", "This sale has no items to print.", parent=self)
+            return None
+        top = parent or self.winfo_toplevel()
+        previous_grab = top.grab_current()
         win = tk.Toplevel(top)
-        win.title("Select Gift Items")
-        win.geometry("500x480")
-        win.minsize(440, 380)
+        win.title("Gift Receipts")
+        width, height = 620, 520
+        x = max(0, (win.winfo_screenwidth() - width) // 2)
+        y = max(0, (win.winfo_screenheight() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.minsize(540, 420)
         win.configure(bg=UI.CONTENT_BG)
         win.transient(top)
         win.grab_set()
@@ -6179,7 +6166,7 @@ class CashierPage(tk.Frame):
 
         tk.Label(
             box.inner,
-            text="Select Gift Items",
+            text="Gift Receipts",
             font=UI.FONT_LG,
             bg=UI.CARD,
             fg=UI.TEXT
@@ -6187,17 +6174,33 @@ class CashierPage(tk.Frame):
 
         tk.Label(
             box.inner,
-            text="Uncheck items to exclude them, or adjust their quantities for the gift receipt.",
+            text="Choose the gift items and quantities. Print one receipt per product, one per unit, or combine them.",
             font=UI.FONT_MD,
             bg=UI.CARD,
-            fg="#475569"
+            fg="#475569",
+            wraplength=540,
+            justify="left",
         ).pack(anchor="w", pady=(4, 10))
+
+        tools_row = tk.Frame(box.inner, bg=UI.CARD)
+        tools_row.pack(fill="x", pady=(0, 4))
+        item_rows = []
+        count_text = tk.StringVar()
+
+        def set_all(value):
+            for row in item_rows:
+                row["var_checked"].set(value)
+                if row["spin_widget"] is not None:
+                    row["spin_widget"].configure(state="normal" if value else "disabled")
+
+        GhostButton(tools_row, "Select All", lambda: set_all(True)).pack(side="left", padx=(0, 6))
+        GhostButton(tools_row, "Clear All", lambda: set_all(False)).pack(side="left")
+        tk.Label(tools_row, textvariable=count_text, font=UI.FONT_SM, bg=UI.CARD, fg=UI.MUTED).pack(side="right")
 
         # Scrollable container for the items list
         scroll = VScrollableFrame(box.inner, bg=UI.CARD)
         scroll.pack(fill="both", expand=True, pady=(0, 10))
 
-        item_rows = []
         for it in items:
             row = tk.Frame(scroll.inner, bg=UI.CARD)
             row.pack(fill="x", pady=4)
@@ -6222,11 +6225,11 @@ class CashierPage(tk.Frame):
             var_spin = None
             spin = None
             if qty_val > 1:
-                var_spin = tk.IntVar(value=qty_val)
+                var_spin = tk.StringVar(value=str(qty_val))
                 qty_f = tk.Frame(row, bg=UI.CARD)
                 qty_f.pack(side="right")
                 
-                tk.Label(qty_f, text="Gift Qty:", bg=UI.CARD, fg=UI.TEXT_SOFT, font=UI.FONT_SM).pack(side="left", padx=(5, 2))
+                tk.Label(qty_f, text=f"Gift qty (of {qty_val}):", bg=UI.CARD, fg=UI.TEXT_SOFT, font=UI.FONT_SM).pack(side="left", padx=(5, 2))
                 spin = tk.Spinbox(
                     qty_f,
                     from_=1,
@@ -6250,27 +6253,53 @@ class CashierPage(tk.Frame):
                 "spin_widget": spin
             })
 
+        def update_count(*_args):
+            try:
+                checked = [row for row in item_rows if row["var_checked"].get()]
+                count = sum(stock_quantity(row["var_spin"].get()) if row["var_spin"] is not None else 1 for row in checked)
+                count_text.set(f"{len(checked)} product(s) · {count} unit(s)")
+            except (tk.TclError, ValueError):
+                count_text.set("Check gift quantities")
+
+        for row in item_rows:
+            row["var_checked"].trace_add("write", update_count)
+            if row["var_spin"] is not None:
+                row["var_spin"].trace_add("write", update_count)
+        update_count()
+
         # Bottom buttons
         btns = tk.Frame(box.inner, bg=UI.CARD)
         btns.pack(fill="x", pady=(10, 0))
 
-        result = {"cancelled": True, "selected_items": []}
+        result = None
 
-        def _print_gift():
-            result["cancelled"] = False
+        def _print_gift(mode):
+            nonlocal result
+            chosen_items = []
             for r in item_rows:
                 if r["var_checked"].get():
                     it_copy = dict(r["item_data"])
                     it_copy["name"] = gift_receipt_item_name(it_copy.get("name"))
                     if r["var_spin"] is not None:
+                        max_qty = int(r["item_data"].get("qty", 1))
                         try:
-                            chosen_qty = int(r["var_spin"].get())
-                            max_qty = int(r["item_data"].get("qty", 1))
-                            chosen_qty = max(1, min(max_qty, chosen_qty))
+                            chosen_qty = stock_quantity(r["var_spin"].get())
+                            if not 1 <= chosen_qty <= max_qty:
+                                raise ValueError()
                             it_copy["qty"] = chosen_qty
                         except Exception:
-                            pass
-                    result["selected_items"].append(it_copy)
+                            messagebox.showerror("Gift quantity", f"Enter a whole quantity between 1 and {max_qty} for {it_copy['name']}.", parent=win)
+                            return
+                    chosen_items.append(it_copy)
+            if not chosen_items:
+                messagebox.showinfo("Gift receipts", "Select at least one gift item.", parent=win)
+                return
+            if mode == "unit":
+                result = [[{**item, "qty": 1}] for item in chosen_items for _ in range(int(item["qty"]))]
+            elif mode == "product":
+                result = [[item] for item in chosen_items]
+            else:
+                result = [chosen_items]
             win.grab_release()
             win.destroy()
 
@@ -6278,15 +6307,37 @@ class CashierPage(tk.Frame):
             win.grab_release()
             win.destroy()
 
-        PrimaryButton(btns, "Print Gift Receipt", _print_gift).pack(side="left")
+        PrimaryButton(btns, "Print Separately", lambda: _print_gift("product")).pack(side="left")
+        GhostButton(btns, "One per Unit", lambda: _print_gift("unit")).pack(side="left", padx=(8, 0))
+        GhostButton(btns, "Print Together", lambda: _print_gift("together")).pack(side="left", padx=(8, 0))
         GhostButton(btns, "Cancel", _cancel).pack(side="right")
 
         win.protocol("WM_DELETE_WINDOW", _cancel)
         win.wait_window(win)
+        if previous_grab is not None and previous_grab.winfo_exists():
+            previous_grab.grab_set()
 
-        if result["cancelled"]:
-            return None
-        return result["selected_items"]
+        return result
+
+    def _print_gift_receipts(self, sale, batches, *, parent=None):
+        """Send each selected gift copy as a separate printer job."""
+        sent = 0
+        shop_name = None
+        for items in batches:
+            try:
+                if shop_name is None:
+                    shop_name = get_store_name()
+                if not print_configured_gift_receipt(shop_name, sale, items):
+                    break
+            except Exception:
+                break
+            sent += 1
+        if sent != len(batches):
+            messagebox.showwarning("Gift receipts", f"Sent {sent} of {len(batches)} gift receipts. "
+                                   "Check Settings > Receipt Printer, then use Reprint for the remaining items.",
+                                   parent=parent or self)
+            return False
+        return True
 
     def open_reprint_popup(self):
         """Receipt reprint: Sale ID, receipt barcode scan, or paste."""
@@ -6382,19 +6433,9 @@ class CashierPage(tk.Frame):
             if not sale:
                 messagebox.showerror("Not found", "Sale not found.", parent=win)
                 return
-            selected = self._select_gift_items(items)
-            if selected is None:
-                return
-            if not selected:
-                messagebox.showinfo("Gift receipt", "Select at least one item.", parent=win)
-                return
-            if not print_configured_gift_receipt(get_store_name(), sale, selected):
-                messagebox.showwarning(
-                    "Print", "Gift receipt was not sent. Check Settings > Receipt Printer and use Test Print.",
-                    parent=win,
-                )
-                return
-            _close()
+            batches = self._select_gift_receipts(items, parent=win)
+            if batches and self._print_gift_receipts(sale, batches, parent=win):
+                _close()
 
         PrimaryButton(btns, "Reprint", _do_reprint).pack(side="left")
         GhostButton(btns, "Gift Receipt", _do_gift_reprint).pack(side="left", padx=(8, 0))
@@ -12794,16 +12835,11 @@ class ShiftsPage(tk.Frame):
         if not sale:
             messagebox.showerror("Missing", "Sale not found.")
             return
-        selected = self.winfo_toplevel().cashier_page._select_gift_items(items)
-        if selected is None:
-            return
-        if not selected:
-            messagebox.showinfo("Gift receipt", "Select at least one item.")
-            return
+        cashier = self.winfo_toplevel().cashier_page
         try:
-            ok = bool(print_configured_gift_receipt(get_store_name(), sale, selected))
-            if not ok:
-                messagebox.showwarning("Print", "Gift receipt was not sent. Check Settings > Receipt Printer and use Test Print.")
+            batches = cashier._select_gift_receipts(items)
+            if batches:
+                cashier._print_gift_receipts(sale, batches, parent=self)
         except Exception as exc:
             messagebox.showerror("Print", str(exc))
 
