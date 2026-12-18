@@ -15594,7 +15594,7 @@ class SettingsPage(tk.Frame):
                         variable=self.mode_var).pack(anchor="w", pady=2)
         ttk.Radiobutton(rb, text="Host (main database; share on LAN and mirror to cloud)", value="host", variable=self.mode_var).pack(
             anchor="w", pady=2)
-        ttk.Radiobutton(rb, text="Join (use the Host main database)", value="connect", variable=self.mode_var).pack(anchor="w",
+        ttk.Radiobutton(rb, text="Connect / Join (use the Host main database)", value="connect", variable=self.mode_var).pack(anchor="w",
                                                                                                             pady=2)
         ttk.Radiobutton(rb, text="Cloud (hosted sync with local offline cache)", value="cloud",
                         variable=self.mode_var).pack(anchor="w", pady=2)
@@ -19346,8 +19346,7 @@ if __name__ == "__main__":
     _acquire_single_instance()
     try:
         checking_update = bool(os.environ.get("MASKPOS_UPDATE_NONCE") and os.environ.get("MASKPOS_UPDATE_ACK_PATH"))
-        backend_init(APP_TITLE, interactive=not checking_update,
-                     reuse_saved_connection="--choose-connection" not in sys.argv[1:])
+        backend_init(APP_TITLE, interactive=not checking_update)
         app = MaskPOS()
         if checking_update:
             app.withdraw()

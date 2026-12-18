@@ -2112,7 +2112,7 @@ def _tk_choose_mode(app_title: str) -> Tuple[str, str, int]:
     ).pack(anchor="w", pady=2)
     ttk.Radiobutton(
         rb_frame,
-        text="Join (use the Host main database on Wi-Fi/LAN)",
+        text="Connect / Join (use the Host main database on Wi-Fi/LAN)",
         value="connect",
         variable=mode_var,
     ).pack(anchor="w", pady=2)
