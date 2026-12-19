@@ -1,0 +1,38 @@
+{
+  "patch_sha256": "c0f2129121673c1d6344205fbf344c27e03c0d71476bd587a6a1c5b3891aa9fb",
+  "parts": [
+    {
+      "name": "MaskPOS-v3.16.16-transport-00.bin",
+      "sha256": "c97785b0bc0081d6a282b8517984f43f262d779e10878f30c3c8790f1782ee62",
+      "size": 3145728
+    },
+    {
+      "name": "MaskPOS-v3.16.16-transport-01.bin",
+      "sha256": "979579f623412a9cb475f9e8afc177a8a28c51ab4ce8c8867455973fd596908b",
+      "size": 3145728
+    },
+    {
+      "name": "MaskPOS-v3.16.16-transport-02.bin",
+      "sha256": "a8f6fc5ec40e88e7a26f1c11579e0d2058dd9c4571de0808084f0746d9f84ae2",
+      "size": 3145728
+    },
+    {
+      "name": "MaskPOS-v3.16.16-transport-03.bin",
+      "sha256": "59b4a312e3f8e46bd0d3802f9942f534582516c9d0243cda2931827c9bff32c5",
+      "size": 3145728
+    },
+    {
+      "name": "MaskPOS-v3.16.16-transport-04.bin",
+      "sha256": "53f3ad55912cc08e3a7170eee9b0e8cb8b32486b5082958b69241af713258391",
+      "size": 3145728
+    },
+    {
+      "name": "MaskPOS-v3.16.16-transport-05.bin",
+      "sha256": "0f7ca8d154279a503b8562886987867fe4ec82910c82468ccb0007268a2ab137",
+      "size": 127641
+    }
+  ],
+  "base_sha256": "80923bf443701254389f7eee3aa3f80381a1749318abb3a5c1c9c18b36b81b11",
+  "files": 1981,
+  "recovery_sha256": "772455af71977f8f1ef79906d20d20d5eceaf8e59690f9e4b68b7e3ef8a25d55"
+}

@@ -1,0 +1,16 @@
+name: Reconstruct verified Mask POS 3.16.16
+on:
+  push:
+    branches: [agent/release-31616]
+permissions:
+  contents: write
+jobs:
+  repackage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconstruct and verify tested package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/repackage_31616.py
