@@ -4577,7 +4577,7 @@ def _sumatra_path() -> str:
         return str(p3)
     return ""
 
-def _sumatra_print_pdf(printer_name: str, pdf_path: str, orientation: str = "portrait") -> bool:
+def _sumatra_print_pdf(printer_name: str, pdf_path: str, orientation: str | None = "portrait") -> bool:
     """Print a PDF via SumatraPDF.
 
     Some Sumatra builds do not support newer flags. This version uses only
@@ -4590,11 +4590,12 @@ def _sumatra_print_pdf(printer_name: str, pdf_path: str, orientation: str = "por
         return False
     try:
         # Keep flags minimal for better compatibility with 32-bit SumatraPDF.
+        settings = f"noscale,{orientation}" if orientation else "noscale,disable-auto-rotation"
         subprocess.Popen(
             [
                 exe,
                 "-print-to", printer_name,
-                "-print-settings", f"noscale,{orientation}",
+                "-print-settings", settings,
                 "-silent",
                 "-exit-when-done",
                 pdf_path,
@@ -4771,19 +4772,116 @@ def print_configured_gift_receipt(shop_name: str, sale: dict, items: list[dict])
 
 def get_barcode_printer_config() -> dict:
     """Return saved barcode-label printer configuration."""
+    from barcodes_pdf import label_geometry, DEFAULT_LABEL_WIDTH_CM, DEFAULT_LABEL_HEIGHT_CM
+
     cfg = _load_config()
+    try:
+        width, height, rotation = label_geometry(
+            cfg.get("barcode_label_width_cm", DEFAULT_LABEL_WIDTH_CM), cfg.get("barcode_label_height_cm", DEFAULT_LABEL_HEIGHT_CM),
+            cfg.get("barcode_label_rotation", 0),
+        )
+    except ValueError:
+        width, height, rotation = label_geometry()
     return {
         "barcode_printer_name": (cfg.get("barcode_printer_name") or "").strip(),
         "barcode_print_mode": (cfg.get("barcode_print_mode") or "sumatra").strip(),  # sumatra | open
+        "barcode_label_width_cm": width,
+        "barcode_label_height_cm": height,
+        "barcode_label_rotation": rotation,
     }
 
 
-def set_barcode_printer_config(barcode_printer_name: str, barcode_print_mode: str = "sumatra") -> None:
+def set_barcode_printer_config(barcode_printer_name: str, barcode_print_mode: str = "sumatra", *,
+                               width_cm=None, height_cm=None, rotation=None) -> None:
     """Save barcode-label printer configuration to pos_config.json."""
+    from barcodes_pdf import label_geometry
+
+    previous = get_barcode_printer_config()
+    width, height, angle = label_geometry(
+        previous["barcode_label_width_cm"] if width_cm is None else width_cm,
+        previous["barcode_label_height_cm"] if height_cm is None else height_cm,
+        previous["barcode_label_rotation"] if rotation is None else rotation,
+    )
     cfg = _load_config()
     cfg["barcode_printer_name"] = (barcode_printer_name or "").strip()
     cfg["barcode_print_mode"] = (barcode_print_mode or "sumatra").strip()
+    cfg["barcode_label_width_cm"] = width
+    cfg["barcode_label_height_cm"] = height
+    cfg["barcode_label_rotation"] = angle
     _save_config(cfg)
+
+
+def barcode_printer_paper_size(printer_name: str) -> tuple[float, float] | None:
+    """Read the effective Windows paper size in centimeters."""
+    if os.name != "nt" or not printer_name:
+        return None
+    try:
+        import win32print
+        handle = win32print.OpenPrinter(printer_name)
+        try:
+            mode = win32print.GetPrinter(handle, 9).get("pDevMode") or win32print.GetPrinter(handle, 2).get("pDevMode")
+            if mode and mode.PaperWidth > 0 and mode.PaperLength > 0:
+                width, height = mode.PaperWidth / 100, mode.PaperLength / 100
+                return (height, width) if mode.Orientation == 2 else (width, height)
+        finally:
+            win32print.ClosePrinter(handle)
+    except Exception:
+        pass
+    return None
+
+
+def apply_barcode_printer_paper_size(printer_name: str, width_cm, height_cm, rotation=0) -> tuple[bool, str]:
+    """Set and verify custom paper dimensions in this user's printer preferences."""
+    from barcodes_pdf import label_geometry
+
+    width, height, angle = label_geometry(width_cm, height_cm, rotation)
+    if angle in (90, 270):
+        width, height = height, width
+    if os.name != "nt" or not printer_name:
+        return False, "Select a Windows barcode printer first."
+    try:
+        import win32print
+        import win32con
+
+        handle = win32print.OpenPrinter(printer_name)
+        try:
+            previous = win32print.GetPrinter(handle, 9).get("pDevMode") or win32print.GetPrinter(handle, 2).get("pDevMode")
+            mode = win32print.GetPrinter(handle, 9).get("pDevMode") or win32print.GetPrinter(handle, 2).get("pDevMode")
+            if mode is None:
+                return False, "The selected printer does not expose its paper settings."
+            paper_width, paper_length = round(width * 100), round(height * 100)
+            mode.PaperSize = win32con.DMPAPER_USER
+            mode.PaperWidth = paper_width
+            mode.PaperLength = paper_length
+            mode.Orientation = win32con.DMORIENT_PORTRAIT
+            mode.Fields = ((mode.Fields | win32con.DM_PAPERSIZE | win32con.DM_PAPERWIDTH |
+                            win32con.DM_PAPERLENGTH | win32con.DM_ORIENTATION) & ~win32con.DM_FORMNAME)
+            accepted = win32print.DocumentProperties(
+                0, handle, printer_name, mode, mode, win32con.DM_IN_BUFFER | win32con.DM_OUT_BUFFER,
+            )
+            if accepted != 1 or (mode.PaperWidth, mode.PaperLength, mode.Orientation) != (paper_width, paper_length, 1):
+                return False, "The printer driver did not accept this size. Open Printer Preferences to choose its label paper."
+            win32print.SetPrinter(handle, 9, {"pDevMode": mode}, 0)
+            actual = win32print.GetPrinter(handle, 9).get("pDevMode")
+            if not actual or (actual.PaperWidth, actual.PaperLength, actual.Orientation) != (paper_width, paper_length, 1):
+                if previous is not None:
+                    win32print.SetPrinter(handle, 9, {"pDevMode": previous}, 0)
+                return False, "Windows did not retain the requested label size. Open Printer Preferences to configure it."
+            return True, f"Printer paper set to {width:g} × {height:g} cm."
+        finally:
+            win32print.ClosePrinter(handle)
+    except Exception as exc:
+        return False, f"Could not apply the printer paper size: {exc}"
+
+
+def open_barcode_printer_preferences(printer_name: str) -> bool:
+    if os.name != "nt" or not printer_name:
+        return False
+    try:
+        subprocess.Popen(["rundll32.exe", "printui.dll,PrintUIEntry", "/e", "/n", printer_name])
+        return True
+    except OSError:
+        return False
 
 
 def print_configured_barcodes(labels: list[dict], title: str = "Mask POS Labels") -> bool:
@@ -4801,10 +4899,11 @@ def print_configured_barcodes(labels: list[dict], title: str = "Mask POS Labels"
 
         from barcodes_pdf import make_labels_pdf
 
-        pdf_path = str(make_labels_pdf(labels, title=title))
+        pdf_path = str(make_labels_pdf(labels, title=title, width_cm=cfg["barcode_label_width_cm"],
+                                       height_cm=cfg["barcode_label_height_cm"], rotation=cfg["barcode_label_rotation"]))
 
         if mode == "sumatra":
-            ok = _sumatra_print_pdf(printer_name, pdf_path, orientation="landscape")
+            ok = _sumatra_print_pdf(printer_name, pdf_path, orientation=None)
             if ok:
                 return True
             return False

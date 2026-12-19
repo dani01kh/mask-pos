@@ -362,6 +362,9 @@ from backend import (
     test_print_configured,
     get_barcode_printer_config,
     set_barcode_printer_config,
+    barcode_printer_paper_size,
+    apply_barcode_printer_paper_size,
+    open_barcode_printer_preferences,
     print_configured_barcodes,
     send_barcode_labels_to_host,
     test_print_barcode_configured,
@@ -472,7 +475,7 @@ except ModuleNotFoundError:
         lines = [title] + [f"{r.get('date_label','')} {r.get('printed_time','')} {r.get('receipt_code','')} {r.get('printed_amount','')}" for r in (rows or [])]
         return create_temp_receipt_pdf(lines, title=title)
     del _rl_canvas, _rl_letter, _rl_mm, _tmp, _os
-from barcodes_pdf import make_labels_pdf
+from barcodes_pdf import make_labels_pdf, DEFAULT_LABEL_WIDTH_CM, DEFAULT_LABEL_HEIGHT_CM
 import app_update
 
 APP_TITLE = "Mask POS"
@@ -2461,7 +2464,8 @@ class MaskPOS(tk.Tk):
             pass
 
     def _on_escape(self, event):
-        if event.widget.winfo_toplevel() is not self:
+        widget = event.widget
+        if not isinstance(widget, tk.Misc) or not widget.winfo_exists() or widget.winfo_toplevel() is not self:
             return
         if self.exit_fullscreen() == "break":
             return "break"
@@ -2471,7 +2475,8 @@ class MaskPOS(tk.Tk):
     def _global_key_handler(self, event):
         key = event.keysym
         ch = event.char or ""
-        if event.widget.winfo_toplevel() is not self:
+        widget = event.widget
+        if not isinstance(widget, tk.Misc) or not widget.winfo_exists() or widget.winfo_toplevel() is not self:
             return
 
         if key == "F1":
@@ -3972,9 +3977,16 @@ class CashierPage(tk.Frame):
         row2 = tk.Frame(form, bg=UI.CARD)
         row2.pack(fill="x", pady=6)
         tk.Label(row2, text="Discount %", width=14, anchor="w", bg=UI.CARD, fg=UI.TEXT).pack(side="left")
-        disc_e = tk.Entry(row2, font=("Segoe UI", 14), width=12, bd=1, relief="solid")
-        disc_e.insert(0, str(float(line.get("discount_pct") or 0)))
+        discount_var = tk.StringVar(value=str(float(line.get("discount_pct") or 0)))
+        disc_e = tk.Entry(row2, textvariable=discount_var, font=("Segoe UI", 14), width=12, bd=1, relief="solid")
         disc_e.pack(side="left")
+        discount_edited = False
+
+        def mark_discount_edited(*_args):
+            nonlocal discount_edited
+            discount_edited = True
+
+        discount_var.trace_add("write", mark_discount_edited)
 
         quick = tk.Frame(box.inner, bg=UI.CARD)
         quick.pack(fill="x", pady=(10, 0))
@@ -4004,6 +4016,8 @@ class CashierPage(tk.Frame):
         hint.pack(anchor="w", pady=(10, 0))
 
         def apply():
+            if not win.winfo_exists():
+                return
             try:
                 new_price = float(decimal_amount(price_e.get().strip() or "0"))
                 if new_price != float(line.get("price") or 0):
@@ -4030,6 +4044,11 @@ class CashierPage(tk.Frame):
                 old_disc = float(line.get("discount_pct") or 0.0)
             except Exception:
                 old_disc = 0.0
+
+            # A new manual price replaces an automatic sale price unless the
+            # cashier also explicitly changes the discount percentage.
+            if abs(new_price - old_price) > 1e-9 and line.get("sale_applied") and not discount_edited:
+                val = 0.0
 
             self._remember_cart_state()
             if "original_price" not in line:
@@ -4064,8 +4083,18 @@ class CashierPage(tk.Frame):
 
         disc_e.focus_set()
         disc_e.select_range(0, tk.END)
-        win.bind("<Return>", lambda _event: apply())
-        win.bind("<Escape>", lambda _event: win.destroy())
+        def apply_from_key(_event):
+            apply()
+            return "break"
+
+        def cancel_from_key(_event):
+            if win.winfo_exists():
+                win.destroy()
+            return "break"
+
+        win.bind("<Return>", apply_from_key)
+        win.bind("<KP_Enter>", apply_from_key)
+        win.bind("<Escape>", cancel_from_key)
 
     def refresh_picker(self):
         query = self._picker_query.get().strip().casefold()
@@ -15941,6 +15970,9 @@ class SettingsPage(tk.Frame):
         self.print_mode_var = tk.StringVar(value=pr_cfg.get("print_mode", "raw"))
         self.bc_printer_var = tk.StringVar(value=bc_cfg.get("barcode_printer_name", ""))
         self.bc_print_mode_var = tk.StringVar(value=bc_cfg.get("barcode_print_mode", "sumatra"))
+        self.bc_width_var = tk.StringVar(value=f"{bc_cfg['barcode_label_width_cm']:g}")
+        self.bc_height_var = tk.StringVar(value=f"{bc_cfg['barcode_label_height_cm']:g}")
+        self.bc_rotation_var = tk.StringVar(value=str(bc_cfg["barcode_label_rotation"]))
 
         tk.Label(body.inner, text="Receipt Printer", font=UI.FONT_MD, bg=UI.CARD, fg=UI.TEXT).pack(anchor="w",
                                                                                                    pady=(18, 6))
@@ -16047,11 +16079,74 @@ class SettingsPage(tk.Frame):
         ttk.Combobox(bc_row, values=["sumatra", "open"], textvariable=self.bc_print_mode_var, width=12,
                      state="readonly").pack(side="left")
 
-        def test_bc():
+        size_row = tk.Frame(body.inner, bg=UI.CARD)
+        size_row.pack(fill="x", pady=(10, 0))
+        for label, variable in (("Width (cm)", self.bc_width_var), ("Height (cm)", self.bc_height_var)):
+            ttk.Label(size_row, text=label, background=UI.CARD).pack(side="left", padx=(0, 5))
+            ttk.Entry(size_row, textvariable=variable, width=7).pack(side="left", padx=(0, 12))
+        ttk.Label(size_row, text="Rotation (°)", background=UI.CARD).pack(side="left", padx=(0, 5))
+        ttk.Combobox(size_row, values=("0", "90", "180", "270"), textvariable=self.bc_rotation_var,
+                     width=5, state="readonly").pack(side="left", padx=(0, 12))
+
+        def reset_label_size():
+            self.bc_width_var.set(f"{DEFAULT_LABEL_WIDTH_CM:g}")
+            self.bc_height_var.set(f"{DEFAULT_LABEL_HEIGHT_CM:g}")
+            self.bc_rotation_var.set("0")
+
+        ttk.Button(size_row, text="Reset Size", command=reset_label_size).pack(side="left")
+
+        paper_status = tk.StringVar(value="")
+        tk.Label(body.inner, textvariable=paper_status, bg=UI.CARD, fg=UI.MUTED,
+                 anchor="w", wraplength=720, justify="left").pack(anchor="w", pady=(6, 0))
+
+        def refresh_barcode_paper(_event=None):
+            paper = barcode_printer_paper_size(self.bc_printer_var.get().strip())
+            if paper:
+                paper_status.set(f"Windows printer paper: {paper[0]:g} × {paper[1]:g} cm. Apply Size to Printer to match the label settings.")
+            else:
+                paper_status.set("Select a printer and use Printer Preferences to configure its label paper.")
+
+        def refresh_barcode_printers():
+            bc_combo.configure(values=[""] + list_printers())
+            refresh_barcode_paper()
+
+        bc_combo.bind("<<ComboboxSelected>>", refresh_barcode_paper)
+        ttk.Button(bc_row, text="Refresh", command=refresh_barcode_printers).pack(side="left", padx=(8, 0))
+        refresh_barcode_paper()
+
+        def save_barcode_settings(show_message=False):
             try:
-                set_barcode_printer_config(self.bc_printer_var.get().strip(), self.bc_print_mode_var.get().strip())
-            except Exception:
-                pass
+                set_barcode_printer_config(self.bc_printer_var.get().strip(), self.bc_print_mode_var.get().strip(),
+                                           width_cm=self.bc_width_var.get(), height_cm=self.bc_height_var.get(),
+                                           rotation=self.bc_rotation_var.get())
+            except Exception as exc:
+                messagebox.showerror("Barcode label settings", str(exc), parent=self)
+                return False
+            if show_message:
+                messagebox.showinfo("Barcode label settings", "Label settings saved.", parent=self)
+            return True
+
+        def apply_label_paper():
+            if not self.bc_printer_var.get().strip():
+                messagebox.showwarning("Barcode printer", "Select a barcode printer first.", parent=self)
+                return
+            if not save_barcode_settings():
+                return
+            ok, message = apply_barcode_printer_paper_size(self.bc_printer_var.get().strip(), self.bc_width_var.get(),
+                                                          self.bc_height_var.get(), self.bc_rotation_var.get())
+            refresh_barcode_paper()
+            if ok:
+                messagebox.showinfo("Barcode printer", message, parent=self)
+            else:
+                messagebox.showwarning("Barcode printer", message, parent=self)
+
+        def printer_preferences():
+            if not open_barcode_printer_preferences(self.bc_printer_var.get().strip()):
+                messagebox.showwarning("Printer Preferences", "Select an installed barcode printer first.", parent=self)
+
+        def test_bc():
+            if not save_barcode_settings():
+                return
             ok2 = False
             try:
                 ok2 = bool(test_print_barcode_configured())
@@ -16063,7 +16158,12 @@ class SettingsPage(tk.Frame):
                 messagebox.showwarning("Test Label",
                                        "Could not print the test label. Check printer name and SumatraPDF settings.")
 
-        ttk.Button(body.inner, text="Test Label", command=test_bc).pack(anchor="w", pady=(10, 0))
+        label_actions = tk.Frame(body.inner, bg=UI.CARD)
+        label_actions.pack(anchor="w", fill="x", pady=(10, 0))
+        ttk.Button(label_actions, text="Save Label Settings", command=lambda: save_barcode_settings(True)).pack(side="left", padx=(0, 8))
+        ttk.Button(label_actions, text="Apply Size to Printer", command=apply_label_paper).pack(side="left", padx=(0, 8))
+        ttk.Button(label_actions, text="Printer Preferences", command=printer_preferences).pack(side="left", padx=(0, 8))
+        ttk.Button(label_actions, text="Test Label", command=test_bc).pack(side="left")
 
         def clear_barcode_queue():
             prn = (self.bc_printer_var.get() or "").strip()
@@ -16458,13 +16558,10 @@ class SettingsPage(tk.Frame):
                     messagebox.showerror("Protected mode", "Wrong password.")
                     return
 
+            if not save_barcode_settings():
+                return
             try:
                 set_printer_config(self.printer_var.get().strip(), self.print_mode_var.get().strip())
-            except Exception:
-                pass
-
-            try:
-                set_barcode_printer_config(self.bc_printer_var.get().strip(), self.bc_print_mode_var.get().strip())
             except Exception:
                 pass
             try:

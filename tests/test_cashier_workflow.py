@@ -467,6 +467,53 @@ with (patch.object(app.simpledialog, "askinteger", return_value=2),
       patch.object(messagebox, "showwarning")):
     press(products, "Print + Add Stock")
     assert backend.find_product_by_barcode(stock_code)["stock_qty"] == 3
+
+price_code = "8888888888883"
+pos_logic.add_product("Manual price test", sell_price=30, stock_qty=5, barcode=price_code)
+backend.update_seasonal_sale_items({price_code: {"type": "percent", "pct": 20}}, enable=True)
+scan(price_code)
+assert cashier.cart_lines[0]["line_total"] == 24
+cashier.tree.selection_set(cashier.tree.get_children()[0])
+price_bindings = {}
+original_bind = tk.Toplevel.bind
+def capture_price_binding(widget, sequence=None, callback=None, add=None):
+    if callback:
+        price_bindings[sequence] = callback
+    return original_bind(widget, sequence, callback, add)
+with patch.object(tk.Toplevel, "bind", capture_price_binding):
+    cashier.set_line_discount()
+dialog = ui.grab_current()
+price_entry = next(w for w in descendants(dialog) if type(w) is tk.Entry)
+price_entry.delete(0, tk.END)
+price_entry.insert(0, "20")
+assert price_bindings["<Return>"](None) == "break"
+assert cashier.cart_lines[0]["line_total"] == 20
+assert backend.find_product_by_barcode(price_code)["sell_price"] == 30
+from types import SimpleNamespace
+assert ui._global_key_handler(SimpleNamespace(keysym="Return", char=chr(13), widget="closed-price-dialog")) is None
+cashier.primary_action_btn.invoke()
+cashier.primary_action_btn.invoke()
+assert not cashier.cart_lines and backend.find_product_by_barcode(price_code)["stock_qty"] == 4
+with (patch.object(app, "list_printers", return_value=["Test barcode printer"]),
+      patch.object(app, "barcode_printer_paper_size", return_value=(5.9, 2.7)),
+      patch.object(app, "apply_barcode_printer_paper_size", return_value=(True, "Saved")) as apply_size,
+      patch.object(app, "test_print_barcode_configured", return_value=True) as test_label):
+    settings = ui._get_page("SettingsPage")
+    settings.bc_printer_var.set("Test barcode printer")
+    settings.bc_width_var.set("5.5")
+    settings.bc_height_var.set("3.2")
+    settings.bc_rotation_var.set("90")
+    def settings_press(label):
+        next(w for w in descendants(settings) if isinstance(w, ttk.Button) and w.cget("text") == label).invoke()
+    settings_press("Save Label Settings")
+    cfg = backend.get_barcode_printer_config()
+    assert (cfg["barcode_label_width_cm"], cfg["barcode_label_height_cm"], cfg["barcode_label_rotation"]) == (5.5, 3.2, 90)
+    settings_press("Apply Size to Printer")
+    apply_size.assert_called_once_with("Test barcode printer", "5.5", "3.2", "90")
+    settings_press("Test Label")
+    test_label.assert_called_once()
+    settings_press("Reset Size")
+    assert (settings.bc_width_var.get(), settings.bc_height_var.get(), settings.bc_rotation_var.get()) == ("5.9", "2.7", "0")
 ui.destroy()
 backend.stop_backend()
 '''
