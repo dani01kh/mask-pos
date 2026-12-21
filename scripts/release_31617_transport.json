@@ -1,0 +1,48 @@
+{
+  "base_sha256": "48a1d4a31a466d0ada4a9f72f08827d1c8f7ee4e988a4274bcf2042a5fe1eaf0",
+  "patch_sha256": "10e6be2a42545c758f3d8b0d299441fabe99133281c3ae43d042916eb4efe785",
+  "parts": [
+    {
+      "name": "MaskPOS-v3.16.17-transport-00.bin",
+      "size": 3145728,
+      "sha256": "63bfec256b22a5ef4a7194f87df56ffccb62dfbd7cb55664f283febaa4590bc7"
+    },
+    {
+      "name": "MaskPOS-v3.16.17-transport-01.bin",
+      "size": 3145728,
+      "sha256": "287521e7a722b71d23e0127b2351f0624da61558914d27e55b59caed59b7c949"
+    },
+    {
+      "name": "MaskPOS-v3.16.17-transport-02.bin",
+      "size": 3145728,
+      "sha256": "78de8a6cef8d70bdde7de285b33df147c83c1e59bc9651fe3b378539e0e85644"
+    },
+    {
+      "name": "MaskPOS-v3.16.17-transport-03.bin",
+      "size": 3145728,
+      "sha256": "0564859d54081252ee56f26169f89d74bc9c65bca268d34fe4c9cf2206c69238"
+    },
+    {
+      "name": "MaskPOS-v3.16.17-transport-04.bin",
+      "size": 3145728,
+      "sha256": "1c75178898bf618e3db94b508791d46da67fa23c82cf461d2f35e5a5a3bdeaf4"
+    },
+    {
+      "name": "MaskPOS-v3.16.17-transport-05.bin",
+      "size": 140864,
+      "sha256": "6335493a1bf8d86d4eb7fe64b6fad649efbd8e91beb5d18925cd14388e56e7d2"
+    }
+  ],
+  "files": 1981,
+  "changed": [
+    "MaskPOS/MaskPOS.exe",
+    "MaskPOS/_internal/base_library.zip",
+    "MaskPOS/_internal/install_maskpos_update.ps1"
+  ],
+  "deleted": [],
+  "recovery_sha256": "4cd35fce693fde4d41c4936f7f71b995025c08cd06af24cc1c060973ccf1a9a1",
+  "deltas": {
+    "MaskPOS/MaskPOS.exe": "exe.delta",
+    "MaskPOS/_internal/base_library.zip": "base_library.delta"
+  }
+}
