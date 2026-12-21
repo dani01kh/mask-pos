@@ -1,11 +1,13 @@
 """Exercise the real Windows installer using disposable fake applications."""
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import tempfile
+import threading
 import unittest
 import zipfile
 from types import SimpleNamespace
@@ -15,6 +17,85 @@ import app_update
 
 PROJECT = Path(__file__).resolve().parents[1]
 CSC = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+
+
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.archive = self.root / "package.zip"
+        with zipfile.ZipFile(self.archive, "w") as package:
+            package.writestr("MaskPOS/MaskPOS.exe", os.urandom(1024 * 1024))
+            package.writestr("MaskPOS/_internal/marker.txt", "new")
+        self.payload = self.archive.read_bytes()
+        self.ranges = []
+        payload, ranges = self.payload, self.ranges
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested_range = self.headers.get("Range")
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/package")
+                    self.end_headers()
+                    return
+                ranges.append(requested_range)
+                start = int(requested_range.removeprefix("bytes=").rstrip("-")) if requested_range else 0
+                self.send_response(206 if requested_range else 200)
+                if requested_range:
+                    self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+                self.send_header("Content-Length", str(len(payload) - start))
+                self.end_headers()
+                if len(ranges) == 1 and not requested_range:
+                    self.wfile.write(payload[: len(payload) // 2])
+                else:
+                    self.wfile.write(payload[start:])
+
+            def log_message(self, *_args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.info = {
+            "download_url": f"http://127.0.0.1:{self.server.server_port}/redirect",
+            "asset_name": "MaskPOS-test.zip",
+            "asset_size": len(payload),
+            "asset_sha256": hashlib.sha256(payload).hexdigest(),
+        }
+
+    def test_resumes_interrupted_download_and_reuses_verified_package(self):
+        with patch.object(app_update, "_update_root", return_value=self.root), patch.object(app_update.time, "sleep"):
+            path = app_update.download_update(self.info)
+            self.assertEqual(path.read_bytes(), self.payload)
+            self.assertEqual(len(self.ranges), 2)
+            self.assertTrue(self.ranges[1].startswith("bytes="))
+            self.assertEqual(app_update.download_update(self.info), path)
+            self.assertEqual(len(self.ranges), 2)
+            self.assertFalse(path.with_suffix(".zip.part").exists())
+
+    def test_integrity_failure_never_installs_invalid_download(self):
+        self.info["asset_sha256"] = "0" * 64
+        with patch.object(app_update, "_update_root", return_value=self.root), patch.object(app_update.time, "sleep"), patch.object(app_update, "DOWNLOAD_ATTEMPTS", 2):
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                app_update.download_update(self.info)
+        self.assertFalse((self.root / "downloads/MaskPOS-test.zip").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell required")
+    def test_recovery_resumes_interrupted_download_through_redirect(self):
+        recovery = PROJECT / "scripts/recover_maskpos_update.ps1"
+        script = self.root / "download-test.ps1"
+        functions = recovery.read_text(encoding="utf-8").split("function Get-RunningRegisters", 1)[0]
+        script.write_text(functions + "\nGet-VerifiedPackage $env:TEST_URL $env:TEST_ZIP ([long]$env:TEST_SIZE) $env:TEST_HASH\n", encoding="utf-8")
+        destination = self.root / "recovery.zip"
+        env = dict(os.environ, TEST_URL=self.info["download_url"], TEST_ZIP=str(destination), TEST_SIZE=str(len(self.payload)), TEST_HASH=self.info["asset_sha256"])
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script), "-InstallerScript", "test"], env=env, capture_output=True, text=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(destination.read_bytes(), self.payload)
+        self.assertEqual(len(self.ranges), 2)
+        self.assertTrue(self.ranges[1].startswith("bytes="))
 
 
 class InstallerHandoffTests(unittest.TestCase):

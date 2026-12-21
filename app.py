@@ -1888,7 +1888,7 @@ class MaskPOS(tk.Tk):
             pass
 
     def check_for_app_update(self, silent=False, status_var=None):
-        if getattr(self, "_update_check_running", False):
+        if getattr(self, "_update_check_running", False) or getattr(self, "_update_install_running", False):
             return
         self._update_check_running = True
         if status_var is not None:
@@ -1943,6 +1943,9 @@ class MaskPOS(tk.Tk):
                 "After you manually install the next packaged version, future updates can install from inside the app."
             )
             return
+        if getattr(self, "_update_install_running", False):
+            return
+        self._update_install_running = True
 
         def set_status(text):
             if status_var is not None:
@@ -1971,8 +1974,11 @@ class MaskPOS(tk.Tk):
             except Exception as exc:
                 error = str(exc)
                 try:
-                    self.after(0, lambda: messagebox.showwarning("App update", f"Download failed.\n{error}"))
-                    self.after(0, lambda: set_status(f"Download failed: {error}"))
+                    def download_failed():
+                        self._update_install_running = False
+                        messagebox.showwarning("App update", f"Download failed.\n{error}")
+                        set_status(f"Download failed: {error}")
+                    self.after(0, download_failed)
                 except Exception:
                     pass
                 return
@@ -1982,6 +1988,7 @@ class MaskPOS(tk.Tk):
                     "Install update",
                     "The update has downloaded.\n\nMask POS will close, install the update, and reopen. Continue?"
                 ):
+                    self._update_install_running = False
                     set_status("Update downloaded but not installed.")
                     return
                 waiting = tk.Toplevel(self)
@@ -1998,6 +2005,7 @@ class MaskPOS(tk.Tk):
 
                 def finish_install(error=None):
                     if error is not None:
+                        self._update_install_running = False
                         waiting.destroy()
                         set_status(f"Install failed: {error}")
                         messagebox.showwarning("App update", f"Could not start installer.\n{error}", parent=self)
@@ -2016,8 +2024,14 @@ class MaskPOS(tk.Tk):
                     try:
                         if backend_mode() != "connect":
                             self.after(0, set_status, "Creating a safety backup before updating...")
-                            if not backup_pos_db(upload_offsite=False):
-                                raise RuntimeError("The safety backup could not be verified.")
+                            if (Path(BASE_DIR) / "pos.db").exists():
+                                for attempt in range(3):
+                                    if backup_pos_db(upload_offsite=False):
+                                        break
+                                    if attempt < 2:
+                                        time.sleep(1)
+                                else:
+                                    raise RuntimeError("The safety backup could not be verified. Check free disk space and access to the backups folder, then retry.")
                         self.after(0, set_status, "Waiting for the update installer...")
                         app_update.launch_installer(
                             zip_path,

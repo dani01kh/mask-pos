@@ -5,13 +5,21 @@
  [Parameter(Mandatory=$true)][int]$ParentPid,
  [Parameter(Mandatory=$true)][string]$LogPath,
  [Parameter(Mandatory=$true)][string]$ResultPath,
- [switch]$NonInteractive, [string]$ExpectedVersion,
+ [switch]$NonInteractive, [switch]$ShowFailureDialog, [string]$ExpectedVersion,
  [Parameter(Mandatory=$true)][string]$ExpectedSha256
 )
 $ErrorActionPreference = 'Stop'
 function Write-State([string]$State, [string]$Message) {
  @{state=$State; status=$State; message=$Message} | ConvertTo-Json | Set-Content -LiteralPath "$ResultPath.tmp" -Encoding UTF8
- Move-Item -LiteralPath "$ResultPath.tmp" -Destination $ResultPath -Force
+ for ($attempt = 1; $attempt -le 20; $attempt++) {
+  try {
+   Move-Item -LiteralPath "$ResultPath.tmp" -Destination $ResultPath -Force
+   break
+  } catch {
+   if ($attempt -eq 20) { throw }
+   Start-Sleep -Milliseconds 100
+  }
+ }
  Add-Content -LiteralPath $LogPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $State $Message"
 }
 function Assert-Child([string]$Root, [string]$Target) {
@@ -31,6 +39,7 @@ $tempExtract = Join-Path ([IO.Path]::GetTempPath()) ('MaskPOS_Update_' + [guid]:
 $backupDir = $null
 $changed = @()
 $updatedProcess = $null
+$registerClosed = $false
 $protectedFiles = @('*.db', '*.db-*', '*.sqlite*', 'pos_config.json', 'cloudflare_pos_config.json', 'cloud_sync_device.json', 'config.json', 'maskpos.lock', 'cashier_recovery.json', 'pending_exchange_credit.json', '.restore_pending.json')
 $protectedDirs = @('backups', 'data', 'receipts', 'reports', 'update_backups', '__pycache__')
 try {
@@ -38,11 +47,12 @@ try {
  if ($ExpectedSha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'A valid SHA-256 digest is required' }
  if ((Get-FileHash -LiteralPath $PackageZip -Algorithm SHA256).Hash -ne $ExpectedSha256) { throw 'Update SHA-256 verification failed' }
  Write-State 'ready' 'Verified package; waiting for Mask POS to close.'
- $deadline = (Get-Date).AddSeconds(45)
+ $deadline = (Get-Date).AddSeconds(120)
  while ($ParentPid -gt 0 -and (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
   if ((Get-Date) -ge $deadline) { throw 'Mask POS did not close. No application files were replaced.' }
   Start-Sleep -Milliseconds 250
  }
+ $registerClosed = $true
  if (Test-Path -LiteralPath (Join-Path $AppDir '.restore_pending.json')) { throw 'Complete the pending database restore before updating' }
  New-Item -ItemType Directory -Path $tempExtract | Out-Null
  Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -94,7 +104,7 @@ try {
   Remove-Item Env:MASKPOS_UPDATE_NONCE -ErrorAction SilentlyContinue
  }
  Write-State 'checking' 'Checking updated register startup.'
- $deadline = (Get-Date).AddSeconds(90)
+ $deadline = (Get-Date).AddSeconds(180)
  $healthy = $false
  while ((Get-Date) -lt $deadline) {
   $updatedProcess.Refresh()
@@ -127,8 +137,15 @@ try {
    $message += ' Previous application files were restored.'
    Start-Process -FilePath $RestartExe -WorkingDirectory $AppDir -WindowStyle Hidden
   } catch { $message += " Rollback needs attention: $($_.Exception.Message). Backup: $backupDir" }
+ } elseif ($registerClosed -and $ParentPid -gt 0) {
+  try { Start-Process -FilePath $RestartExe -WorkingDirectory $AppDir -WindowStyle Hidden }
+  catch { $message += " Could not reopen Mask POS: $($_.Exception.Message)" }
  }
  Write-State 'failed' $message
+ if ($ShowFailureDialog -and $registerClosed) {
+  Add-Type -AssemblyName System.Windows.Forms
+  [void][System.Windows.Forms.MessageBox]::Show("$message`r`n`r`nInstaller log: $LogPath", 'Mask POS update', 'OK', 'Warning')
+ }
  throw $message
 } finally {
  if (Test-Path -LiteralPath $tempExtract) {
