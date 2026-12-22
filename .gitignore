@@ -19,6 +19,12 @@ venv32/
 
 # Build and packaged output
 build/
+build64*/
+dist64*/
+dist_build_*/
+bundle_fix_smoke*/
+live_update_repair*/
+updater_e2e_test/
 dist/
 dist_build_auto_send/
 package_runtime/
@@ -32,6 +38,8 @@ cloudflare-pos-api/.wrangler/
 
 # Runtime data and generated business output
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 *.lock
@@ -50,7 +58,14 @@ pos_config.json
 cloudflare_pos_config.json
 cloud_sync_device.json
 config.json
+cashier_recovery.json
+pending_exchange_credit.json
+ai_assistant_audit.jsonl
+.restore_pending.json
 
 # OS noise
 Thumbs.db
 Desktop.ini
+.codex-diagnostics/
+build_local_*/
+release_local_*/

@@ -14,10 +14,12 @@ from pathlib import Path
 import requests
 
 
-APP_VERSION = "3.16"
+APP_VERSION = "3.16.17"
 GITHUB_REPO = "dani01kh/mask-pos"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 INSTALLER_SCRIPT_NAME = "install_maskpos_update.ps1"
+INSTALLER_READY_TIMEOUT = 180
+DOWNLOAD_ATTEMPTS = 6
 
 PROTECTED_FILES = {
     "pos.db",
@@ -30,6 +32,7 @@ PROTECTED_FILES = {
     "maskpos.lock",
     "cashier_recovery.json",
     "pending_exchange_credit.json",
+    ".restore_pending.json",
 }
 PROTECTED_DIRS = {
     "backups",
@@ -43,6 +46,19 @@ PROTECTED_DIRS = {
 
 def current_version() -> str:
     return APP_VERSION
+
+
+def acknowledge_startup() -> Path | None:
+    """Tell the installer the updated register has initialized."""
+    nonce = os.environ.get("MASKPOS_UPDATE_NONCE", "")
+    target = os.environ.get("MASKPOS_UPDATE_ACK_PATH", "")
+    if not nonce or not target:
+        return None
+    path = Path(target)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps({"nonce": nonce, "pid": os.getpid(), "version": APP_VERSION}), encoding="utf-8")
+    os.replace(temporary, path)
+    return path
 
 
 def _version_parts(value: str) -> tuple:
@@ -68,14 +84,22 @@ def _asset_score(asset: dict) -> tuple:
 
 
 def check_for_update(timeout: int = 10) -> dict:
-    response = requests.get(
-        LATEST_RELEASE_URL,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"MaskPOS/{APP_VERSION}",
-        },
-        timeout=timeout,
-    )
+    for attempt in range(3):
+        try:
+            response = requests.get(
+                LATEST_RELEASE_URL,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"MaskPOS/{APP_VERSION}",
+                },
+                timeout=timeout,
+            )
+            if response.status_code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                break
+        except requests.RequestException:
+            if attempt == 2:
+                raise
+        time.sleep(attempt + 1)
     if response.status_code == 404:
         raise RuntimeError(
             "The Mask POS GitHub release repository is not publicly reachable, "
@@ -105,9 +129,18 @@ def check_for_update(timeout: int = 10) -> dict:
         "notes": str(release.get("body") or "").strip(),
         "asset_name": str((asset or {}).get("name") or "").strip(),
         "asset_sha256": asset_sha256,
+        "asset_size": int((asset or {}).get("size") or 0),
         "download_url": str((asset or {}).get("browser_download_url") or "").strip(),
         "html_url": str(release.get("html_url") or "").strip(),
     }
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def download_update(info: dict, progress=None) -> Path:
@@ -123,36 +156,92 @@ def download_update(info: dict, progress=None) -> Path:
         raise RuntimeError("The selected GitHub update asset is not a ZIP file.")
     zip_path = update_dir / asset_name
     expected_sha256 = str(info.get("asset_sha256") or "").strip().lower()
-    if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
         raise RuntimeError("GitHub returned an invalid SHA-256 digest for this update.")
+    expected_size = int(info.get("asset_size") or 0)
+    partial = zip_path.with_suffix(zip_path.suffix + ".part")
 
-    with requests.get(url, stream=True, timeout=30) as response:
-        response.raise_for_status()
-        total = int(response.headers.get("content-length") or 0)
-        done = 0
-        digest = hashlib.sha256()
-        tmp_path = zip_path.with_suffix(zip_path.suffix + ".part")
-        with open(tmp_path, "wb") as handle:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-                handle.write(chunk)
-                digest.update(chunk)
-                done += len(chunk)
+    def verified(path):
+        return (path.is_file() and (not expected_size or path.stat().st_size == expected_size)
+                and _file_sha256(path) == expected_sha256)
+
+    def complete():
+        _validate_update_zip(partial)
+        os.replace(partial, zip_path)
+        if progress:
+            progress(zip_path.stat().st_size, zip_path.stat().st_size)
+        return zip_path
+
+    if verified(zip_path):
+        _validate_update_zip(zip_path)
+        if progress:
+            progress(zip_path.stat().st_size, zip_path.stat().st_size)
+        return zip_path
+
+    last_error = "The download did not finish."
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        if verified(partial):
+            return complete()
+        offset = partial.stat().st_size if partial.is_file() else 0
+        if expected_size and offset >= expected_size:
+            # A complete but incorrect partial must be downloaded again.
+            partial.unlink(missing_ok=True)
+            offset = 0
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        try:
+            with requests.get(url, headers=headers, stream=True, timeout=(20, 90)) as response:
+                if response.status_code == 416:
+                    partial.unlink(missing_ok=True)
+                    raise RuntimeError("The saved partial download could not be resumed.")
+                response.raise_for_status()
+                if response.status_code == 206:
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+                    if (not match or int(match[1]) != offset or int(match[2]) < offset
+                            or int(match[2]) >= int(match[3])
+                            or (expected_size and int(match[3]) != expected_size)):
+                        partial.unlink(missing_ok=True)
+                        raise RuntimeError("GitHub returned an unexpected download range.")
+                    total = int(match[3])
+                    mode = "ab"
+                elif response.status_code == 200:
+                    # A server may ignore Range and send the entire ZIP again.
+                    offset = 0
+                    total = int(response.headers.get("content-length") or expected_size or 0)
+                    if expected_size and total and total != expected_size:
+                        raise RuntimeError("GitHub returned a different update size.")
+                    mode = "wb"
+                else:
+                    raise RuntimeError(f"Unexpected download response: {response.status_code}.")
+                done = offset
                 if progress:
                     progress(done, total)
-        os.replace(tmp_path, zip_path)
+                with partial.open(mode) as handle:
+                    for chunk in response.iter_content(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        handle.write(chunk)
+                        done += len(chunk)
+                        if total and done > total:
+                            raise RuntimeError("The download exceeded its advertised ZIP size.")
+                        if progress:
+                            progress(done, total)
+                if total and done != total:
+                    raise RuntimeError("The connection closed before the ZIP finished downloading.")
+            if verified(partial):
+                return complete()
+            partial.unlink(missing_ok=True)
+            last_error = "The downloaded update failed its SHA-256 integrity check."
+        except (requests.RequestException, RuntimeError) as exc:
+            last_error = str(exc)
+        if attempt + 1 < DOWNLOAD_ATTEMPTS:
+            time.sleep(min(2 ** attempt, 10))
 
-    actual_sha256 = digest.hexdigest().lower()
-    if expected_sha256 and actual_sha256 != expected_sha256:
-        try:
-            zip_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise RuntimeError("The downloaded update failed its SHA-256 integrity check.")
-
-    _validate_update_zip(zip_path)
-    return zip_path
+    raise RuntimeError(
+        f"The update download was interrupted. Press Download Update again to resume.\n"
+        f"Last error: {last_error}"
+    )
 
 
 def _update_root() -> Path:
@@ -302,6 +391,9 @@ def launch_installer(
     zip_path = Path(zip_path).resolve()
     app_dir_path = Path(app_dir).resolve()
     restart = Path(restart_exe or sys.executable).resolve()
+    expected_sha256 = str(expected_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise RuntimeError("A verified SHA-256 digest is required before installing an update.")
     _preflight_install(zip_path, app_dir_path, restart)
 
     update_root = _update_root()
@@ -317,7 +409,9 @@ def launch_installer(
 
     args = [
         _powershell_executable(),
+        "-NoLogo",
         "-NoProfile",
+        "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
         "-File",
@@ -335,15 +429,13 @@ def launch_installer(
         "-ResultPath",
         str(result_path),
         "-NonInteractive",
+        "-ShowFailureDialog",
     ]
     expected_version = str(expected_version or "").strip().lstrip("vV")
     if expected_version:
         args.extend(["-ExpectedVersion", expected_version])
     expected_sha256 = str(expected_sha256 or "").strip().lower()
-    if expected_sha256:
-        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
-            raise RuntimeError("Invalid expected update SHA-256 value.")
-        args.extend(["-ExpectedSha256", expected_sha256])
+    args.extend(["-ExpectedSha256", expected_sha256])
 
     with open(process_log_path, "ab", buffering=0) as process_log:
         process = subprocess.Popen(
@@ -358,22 +450,22 @@ def launch_installer(
             ),
         )
 
-    ready = False
-    # Windows PowerShell 5.1 can take several seconds to initialize on older
-    # store PCs or while antivirus scans the copied script.
-    deadline = time.time() + 15.0
-    while time.time() < deadline:
+    # Allow PowerShell to initialize and verify the ZIP while the register stays open.
+    deadline = time.monotonic() + INSTALLER_READY_TIMEOUT
+    marker = ""
+    message = ""
+    while True:
         if result_path.is_file():
             try:
                 # Windows PowerShell 5.1's `Set-Content -Encoding UTF8` writes
                 # a BOM. utf-8-sig accepts that output as well as BOM-less JSON.
                 state = json.loads(result_path.read_text(encoding="utf-8-sig")) or {}
                 marker = str(state.get("state") or state.get("status") or "").strip().lower()
+                message = str(state.get("message") or "").strip()
                 if marker in {"waiting_for_parent", "ready", "running"}:
-                    ready = True
                     break
                 if marker in {"failed", "error"}:
-                    raise RuntimeError(str(state.get("message") or "The update installer failed to start."))
+                    raise RuntimeError(message or "The update installer failed to start.")
             except RuntimeError:
                 raise
             except Exception:
@@ -389,17 +481,18 @@ def launch_installer(
                 f"The update installer exited before Mask POS closed (code {exit_code})."
                 + (f"\n\n{detail}" if detail else "")
             )
-        time.sleep(0.1)
-
-    if not ready:
-        try:
-            process.terminate()
-        except Exception:
-            pass
-        raise RuntimeError(
-            "The update installer did not confirm that it was ready. "
-            f"Mask POS stayed open. See {process_log_path}"
-        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            detail = f"\n\nLast installer status: {message}" if message else ""
+            raise RuntimeError(
+                f"The update installer did not become ready within {INSTALLER_READY_TIMEOUT} seconds. "
+                f"Mask POS stayed open.{detail}\n\nInstaller log: {process_log_path}"
+            )
+        time.sleep(min(0.1, remaining))
 
     return {
         "job_dir": str(job_dir),

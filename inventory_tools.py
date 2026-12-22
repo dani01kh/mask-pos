@@ -6,15 +6,31 @@ import json
 import math
 import sqlite3
 import statistics
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import pos_storage
+
+_HOST_EXECUTION = ContextVar("inventory_host_execution", default=False)
+
+
+@contextmanager
+def host_execution():
+    token = _HOST_EXECUTION.set(True)
+    try:
+        yield
+    finally:
+        _HOST_EXECUTION.reset(token)
 
 
 LIFECYCLE_TYPES = {"", "CORE", "SEASONAL", "ONE_TIME"}
 
 
 def _connect(db_path: str | Path):
-    conn = sqlite3.connect(str(db_path), timeout=20)
+    conn = pos_storage.connect(db_path, timeout=20)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -22,8 +38,7 @@ def _connect(db_path: str | Path):
 def ensure_schema(db_path: str | Path) -> None:
     conn = _connect(db_path)
     try:
-        conn.executescript(
-            """
+        schema = """
             CREATE TABLE IF NOT EXISTS inventory_product_settings (
                 barcode TEXT PRIMARY KEY,
                 lifecycle_type TEXT NOT NULL DEFAULT '',
@@ -54,8 +69,17 @@ def ensure_schema(db_path: str | Path) -> None:
                 ON inventory_action_history(created_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_inventory_action_barcode
                 ON inventory_action_history(barcode, created_at DESC);
+            CREATE TABLE IF NOT EXISTS inventory_count_drafts (
+                session_id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'DRAFT', rows_json TEXT NOT NULL,
+                result_json TEXT, updated_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_count_active_device
+                ON inventory_count_drafts(device_id) WHERE status='DRAFT';
             """
-        )
+        for statement in schema.split(";"):
+            if statement.strip():
+                conn.execute(statement)
         conn.commit()
     finally:
         conn.close()
@@ -343,3 +367,121 @@ def mark_reversed(db_path: str | Path, action_id: int, reversal_id: int) -> None
         conn.commit()
     finally:
         conn.close()
+
+
+def load_count_draft(db_path, device_id):
+    ensure_schema(db_path)
+    conn = _connect(db_path)
+    try:
+        row = conn.execute("SELECT session_id,rows_json FROM inventory_count_drafts WHERE device_id=? AND status='DRAFT'", (str(device_id),)).fetchone()
+        return {"session_id": row["session_id"], "rows": json.loads(row["rows_json"])} if row else None
+    finally:
+        conn.close()
+
+
+def save_count_draft(db_path, device_id, rows, session_id=None):
+    ensure_schema(db_path)
+    from money import decimal_amount
+    for row in rows:
+        value = decimal_amount(row["counted"])
+        if value < 0 or value != value.to_integral_value():
+            raise ValueError("Counted quantities must be nonnegative whole numbers")
+        if not str(row["product"].get("barcode") or "").strip():
+            raise ValueError("Counted products need a barcode")
+    with pos_storage.operation("save_stock_count"):
+        conn = _connect(db_path)
+        try:
+            existing = conn.execute("SELECT session_id,status,device_id FROM inventory_count_drafts WHERE session_id=?", (session_id,)).fetchone() if session_id else None
+            if existing and (existing["status"] != "DRAFT" or existing["device_id"] != str(device_id)):
+                raise ValueError("This stock count is already closed or belongs to another terminal")
+            if not rows:
+                if existing:
+                    conn.execute("UPDATE inventory_count_drafts SET status='CANCELLED',updated_at=? WHERE session_id=?", (datetime.now().isoformat(), session_id))
+                return None
+            if session_id and not existing:
+                raise ValueError("Stock count draft not found")
+            if not session_id:
+                active = conn.execute("SELECT session_id FROM inventory_count_drafts WHERE device_id=? AND status='DRAFT'", (str(device_id),)).fetchone()
+                session_id = active[0] if active else uuid.uuid4().hex
+            conn.execute("INSERT INTO inventory_count_drafts(session_id,device_id,rows_json,updated_at) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET rows_json=excluded.rows_json,updated_at=excluded.updated_at",
+                         (session_id, str(device_id), json.dumps(rows), datetime.now().isoformat()))
+            return session_id
+        finally:
+            conn.close()
+
+
+def apply_count_draft(db_path, session_id, actor=""):
+    import pos_logic as logic
+    import supabase_sync as sync
+    if Path(db_path).resolve() != Path(logic.DB_PATH).resolve():
+        raise ValueError("Stock counts must use the active store database")
+    if sync.cloud_configured() and pos_storage.current_connection() is None:
+        sync.init_sync(Path(db_path))
+    ensure_schema(db_path)
+    with pos_storage.operation("apply_stock_count"), host_execution():
+        conn = _connect(db_path)
+        try:
+            draft = conn.execute("SELECT * FROM inventory_count_drafts WHERE session_id=?", (str(session_id),)).fetchone()
+            if draft is None or draft["status"] == "CANCELLED":
+                raise ValueError("Stock count draft not found")
+            if draft["status"] == "APPLIED":
+                return json.loads(draft["result_json"]) | {"already_applied": True}
+            changes = []
+            for row in json.loads(draft["rows_json"]):
+                product = conn.execute("SELECT * FROM products WHERE barcode=? AND COALESCE(is_deleted,0)=0", (row["product"]["barcode"],)).fetchone()
+                if product is None:
+                    raise ValueError("A counted product was removed. Review the count before applying it.")
+                delta = int(row["counted"]) - int(row["system"])
+                if product["stock_qty"] + delta < 0:
+                    raise ValueError(f"Stock changed for {product['name']}; recount that product before applying.")
+                changes.append((dict(product), delta))
+            applied = 0
+            for before, delta in changes:
+                if not delta:
+                    continue
+                if not logic.adjust_stock(before["id"], delta, "Approved physical stock count", "STOCK_COUNT", employee_name=actor):
+                    raise RuntimeError("Stock count could not be applied")
+                after = dict(conn.execute("SELECT * FROM products WHERE id=?", (before["id"],)).fetchone())
+                record_action(db_path, action_type="STOCK_COUNT", product_id=before["id"], barcode=before["barcode"],
+                    product_name=before["name"], description=f"Physical count adjustment {delta:+d}", before=before, after=after, actor=actor)
+                if sync.cloud_configured():
+                    sync.enqueue_in_transaction(conn, device_id=sync._device_id(Path(db_path).parent), event_type="update", entity_type="product", entity_id=after["barcode"], payload=after)
+                applied += 1
+            result = {"changed_products": applied, "already_applied": False}
+            conn.execute("UPDATE inventory_count_drafts SET status='APPLIED',result_json=?,updated_at=? WHERE session_id=?",
+                         (json.dumps(result), datetime.now().isoformat(), session_id))
+            return result
+        finally:
+            conn.close()
+
+
+READ_OPERATIONS = {"inventory_metrics", "get_lifecycle", "list_views", "list_actions", "load_count_draft"}
+WRITE_OPERATIONS = {"set_lifecycle", "save_view", "delete_view", "record_action", "mark_reversed", "save_count_draft", "apply_count_draft"}
+_LOCAL_OPERATIONS = {name: globals()[name] for name in READ_OPERATIONS | WRITE_OPERATIONS | {"ensure_schema"}}
+
+
+def call_on_host(name, db_path, args=(), kwargs=None):
+    if name not in _LOCAL_OPERATIONS:
+        raise ValueError("Unsupported inventory operation")
+    with host_execution():
+        return _LOCAL_OPERATIONS[name](db_path, *args, **(kwargs or {}))
+
+
+def _dispatch(function):
+    @wraps(function)
+    def wrapped(db_path, *args, **kwargs):
+        import backend
+        if not _HOST_EXECUTION.get() and backend.backend_mode() == "connect":
+            if function.__name__ == "ensure_schema":
+                return None
+            payload = {"args": args, "kwargs": kwargs}
+            path = "/inventory/tools/" + function.__name__
+            if function.__name__ in READ_OPERATIONS:
+                return backend._remote_get(path, {"arguments": json.dumps(payload)})["result"]
+            return backend._remote_post(path, payload)["result"]
+        return function(db_path, *args, **kwargs)
+    return wrapped
+
+
+for _name, _function in _LOCAL_OPERATIONS.items():
+    globals()[_name] = _dispatch(_function)
